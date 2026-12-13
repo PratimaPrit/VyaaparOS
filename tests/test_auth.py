@@ -140,6 +140,56 @@ class Api(Base):
         body = self.client.get("/api/me", headers=self.session("admin", merchant="merchant_x")).json()
         self.assertIsNone(body["merchant"])
 
+    def test_owner_adds_new_item_from_order(self):
+        owner = self.session("owner")
+        item = {"name": " Basmati  Rice ", "pack": "10 kg bag", "supplier": "Gupta Traders", "unit_paise": 120000}
+        r = self.client.post("/api/stock/new-item", headers=owner, json=item)
+        self.assertEqual(r.status_code, 201, r.text)
+        sku = "basmati-rice-10-kg-bag"
+        self.assertEqual(r.json()["stock"], {
+            "id": sku, "name": "Basmati Rice", "pack": "10 kg bag", "stock": 0, "threshold": 0,
+            "created_by": "sharma-owner", "source": "order",
+        })
+        self.assertEqual(r.json()["offer"], {
+            "id": sku + "-gupta-traders", "sku": sku, "supplier": "Gupta Traders", "unit_paise": 120000,
+            "fees": 0, "lead_days": 0, "capacity": 100000, "active": True, "source": "owner",
+        })
+        stored = self.store.run(lambda tx: (tx.get("sharma", "stock", sku), tx.get("sharma", "offers", sku + "-gupta-traders")))
+        self.assertEqual(stored, (r.json()["stock"], r.json()["offer"]))
+        self.assertIsNone(self.store.run(lambda tx: tx.get("mehta", "stock", sku)))
+
+        # A plan for the new item picks the owner's quote.
+        f = self.client.post("/api/flows", headers=owner, json={"goal": "Order 50 rice packets by tomorrow"}).json()
+        tomorrow = (datetime.now(ZONE).date() + timedelta(days=1)).isoformat()
+        intent = {"purchase": True, "sku": sku, "quantity": 4, "mode": "buy", "deadline": tomorrow}
+        r = self.client.put(f"/api/flows/{f['id']}", headers=owner, json={"version": f["version"], "intent": intent})
+        self.assertEqual(r.status_code, 200, r.text)
+        order = r.json()["actions"]["order"]["payload"]
+        self.assertEqual((order["supplier"], order["sku"], order["total"]), ("Gupta Traders", sku, 4 * 120000))
+
+        # Duplicates: same id, or the same name and pack in another case/spacing.
+        for body in (item, item | {"name": "BASMATI rice", "pack": "10 KG  bag", "supplier": "Other"},
+                     item | {"name": "Rice", "pack": "1 kg packet"}):
+            with self.subTest(body=body):
+                r = self.client.post("/api/stock/new-item", headers=owner, json=body)
+                self.assertEqual(r.status_code, 409)
+                self.assertIn("is already in the inventory. Pick it from the list.", r.json()["detail"])
+
+    def test_new_item_roles_and_validation(self):
+        item = {"name": "Tea", "pack": "250 g packet", "supplier": "Supplier T", "unit_paise": 9000}
+        r = self.client.post("/api/stock/new-item", headers=self.session("staff"), json=item)
+        self.assertEqual((r.status_code, r.json()["detail"]), (403, "Only the shop owner can add a new item."))
+        admin = self.session("admin", merchant=self.merchant_id("mehta"))
+        self.assertEqual(self.client.post("/api/stock/new-item", headers=admin, json=item).status_code, 201)
+        self.assertEqual(self.store.run(lambda tx: tx.get("mehta", "stock", "tea-250-g-packet"))["stock"], 0)
+        owner = self.session("owner")
+        for bad in ({"name": "  "}, {"unit_paise": 0}, {"unit_paise": 100_000_001}, {"pack": "x" * 61},
+                    {"supplier": ""}, {"name": "चाय", "pack": "पैकेट"}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.client.post("/api/stock/new-item", headers=owner, json=item | bad).status_code, 422)
+        # Editing existing rows stays admin-only.
+        self.assertEqual(self.client.put("/api/stock/rice-1kg", headers=owner, json={"stock": 1}).status_code, 403)
+
     def test_restock_is_owner_or_admin(self):
         r = self.client.post("/api/stock/rice-1kg/restock", headers=self.session("staff"))
         self.assertEqual((r.status_code, r.json()["detail"]), (403, "Only the shop owner can restock."))

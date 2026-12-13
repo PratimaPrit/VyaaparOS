@@ -8,10 +8,13 @@ import {
   Send,
   ShieldCheck,
 } from "lucide-react";
-import { Action, api, canApprove, Channel, Data, dateLabel, Flow, inr, Intent } from "./api";
+import { Action, api, canApprove, Channel, Data, dateLabel, Flow, inr, Intent, type Offer, packCount, packNoun, packParts, packTotal, type Stock } from "./api";
 import { Paged } from "./Paged";
 
 type OrderAction = Action & { received_at?: string; received_qty?: number };
+/** The "Item and pack" option that opens the new-item fields. */
+const NEW_ITEM = "__new__";
+type NewItem = { name: string; pack: string; supplier: string; price: string };
 const CHANGED = "This plan changed. Showing the latest version. Review it again.";
 
 export function Badge({ status }: { status: string }) {
@@ -45,11 +48,29 @@ export function Workflow({
     [excluded, setExcluded] = useState(f.excluded),
     [messages, setMessages] = useState({ ...f.messages }),
     [err, setErr] = useState(""),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    // Quantity typed in packs, or in the pack's own unit (kg, L, g, ml); orders are always whole packs.
+    [byMeasure, setByMeasure] = useState(false),
+    [measureText, setMeasureText] = useState(""),
+    // Owner/admin typing an item that is not in inventory yet (with the supplier's quote).
+    [newItem, setNewItem] = useState<NewItem | null>(null),
+    // The item this form created, listed until the reloaded dashboard has it.
+    [added, setAdded] = useState<Stock | null>(null);
   const editable = ["clarification", "review"].includes(f.status);
   const owner = canApprove(data.user.role);
+  const items = added && !data.stock.some((s) => s.id === added.id) ? [...data.stock, added] : data.stock;
   const order: OrderAction | undefined = f.actions.order,
-    stock = data.stock.find((s) => s.id === f.intent.sku);
+    stock = items.find((s) => s.id === f.intent.sku),
+    // The item picked (or being typed) in the edit form, for the quantity's unit.
+    formStock: Stock | undefined = newItem
+      ? newItem.pack.trim()
+        ? { id: "", name: newItem.name, pack: newItem.pack.trim(), stock: 0, threshold: 0 }
+        : undefined
+      : items.find((s) => s.id === form.sku),
+    formPack = formStock ? packParts(formStock.pack) : null,
+    measured = byMeasure && formPack ? Number(measureText) : NaN;
+  /** Whole packs covering an amount in the pack's unit, rounded up (a 12 kg order of 5 kg bags is 3 bags). */
+  const packsFor = (amount: number) => (formPack && amount > 0 ? Math.ceil(amount / formPack.amount - 1e-9) : null);
   const receivable =
     !!order &&
     ["submitted", "delivered"].includes(order.status) &&
@@ -80,13 +101,34 @@ export function Workflow({
   async function change(op: string) {
     setBusy(true);
     setErr("");
+    let intent = form;
+    if (op === "edit" && form.purchase && newItem) {
+      // Add the typed item (0 stock, the owner's quote as its only offer), then plan with its sku.
+      try {
+        const created = await api<{ stock: Stock; offer: Offer }>("stock/new-item", "POST", {
+          name: newItem.name.trim(),
+          pack: newItem.pack.trim(),
+          supplier: newItem.supplier.trim(),
+          unit_paise: Math.round(Number(newItem.price) * 100),
+        });
+        intent = { ...form, sku: created.stock.id };
+        setAdded(created.stock);
+        setNewItem(null);
+        setForm(intent);
+      } catch (e) {
+        // Typed values stay; a 409 duplicate says to pick the item from the list.
+        setErr((e as Error).message);
+        setBusy(false);
+        return;
+      }
+    }
     try {
       const updating = op === "edit";
       const next = await api<Flow>(
         "flows/" + f.id + (updating ? "" : "/" + op),
         updating ? "PUT" : "POST",
         updating
-          ? { version: f.version, intent: form, excluded, messages }
+          ? { version: f.version, intent, excluded, messages }
           : { version: f.version },
       );
       setEditing(false);
@@ -115,6 +157,7 @@ export function Workflow({
   }
   function edit() {
     setForm({ ...f.intent });
+    setNewItem(null);
     setExcluded(f.excluded);
     setMessages({ ...f.messages });
     setEditing(true);
@@ -188,18 +231,74 @@ export function Workflow({
                 <label>
                   Item and pack
                   <select
-                    value={form.sku || ""}
-                    onChange={(e) => val("sku", e.target.value || null)}
+                    value={newItem ? NEW_ITEM : form.sku || ""}
+                    onChange={(e) => {
+                      // A different pack size: the typed kg no longer maps to these packs.
+                      setByMeasure(false);
+                      const adding = e.target.value === NEW_ITEM;
+                      setNewItem(adding ? newItem ?? { name: "", pack: "", supplier: "", price: "" } : null);
+                      val("sku", adding ? null : e.target.value || null);
+                    }}
                     required
                   >
                     <option value="">Choose an item</option>
-                    {data.stock.map((s) => (
+                    {items.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.name} · {s.pack}
+                        {s.name} · {s.pack} ({packCount(s.pack, s.stock)} in stock)
                       </option>
                     ))}
+                    {/* Only the owner (or the admin) may add items; the server refuses staff too. */}
+                    {owner && <option value={NEW_ITEM}>+ Add a new item…</option>}
                   </select>
                 </label>
+                {owner && newItem && (
+                  <fieldset className="new-item">
+                    <legend>New item</legend>
+                    <label>
+                      Item name
+                      <input
+                        required
+                        maxLength={60}
+                        value={newItem.name}
+                        onChange={(e) => setNewItem({ ...newItem, name: e.target.value })}
+                      />
+                    </label>
+                    <label>
+                      Pack size
+                      <input
+                        required
+                        maxLength={60}
+                        placeholder="10 kg bag"
+                        value={newItem.pack}
+                        onChange={(e) => {
+                          setByMeasure(false);
+                          setNewItem({ ...newItem, pack: e.target.value });
+                        }}
+                      />
+                    </label>
+                    <label>
+                      Supplier
+                      <input
+                        required
+                        maxLength={60}
+                        value={newItem.supplier}
+                        onChange={(e) => setNewItem({ ...newItem, supplier: e.target.value })}
+                      />
+                    </label>
+                    <label>
+                      Price per pack (₹)
+                      <input
+                        type="number"
+                        required
+                        min="0.01"
+                        max="1000000"
+                        step="0.01"
+                        value={newItem.price}
+                        onChange={(e) => setNewItem({ ...newItem, price: e.target.value })}
+                      />
+                    </label>
+                  </fieldset>
+                )}
                 <label>
                   Quantity mode
                   <select
@@ -212,19 +311,62 @@ export function Workflow({
                     <option value="target">Replenish to stock level</option>
                   </select>
                 </label>
-                <label>
-                  {form.mode === "target" ? "Target stock level" : "Quantity"}
-                  <input
-                    type="number"
-                    min="1"
-                    max="100000"
-                    required
-                    value={form.quantity ?? ""}
-                    onChange={(e) =>
-                      val("quantity", e.target.value ? +e.target.value : null)
-                    }
-                  />
-                </label>
+                <div className="qty-field">
+                  <span className="qty-label">{form.mode === "target" ? "Target stock level" : "Quantity"}</span>
+                  <div className="qty-row">
+                    {byMeasure && formPack ? (
+                      <input
+                        aria-label={"Quantity in " + formPack.unit}
+                        type="number"
+                        min="0.001"
+                        step="any"
+                        required
+                        value={measureText}
+                        onChange={(e) => {
+                          setMeasureText(e.target.value);
+                          val("quantity", packsFor(Number(e.target.value)));
+                        }}
+                      />
+                    ) : (
+                      <input
+                        aria-label={"Quantity in " + (formStock ? packNoun(formStock.pack, 2) : "packs")}
+                        type="number"
+                        min="1"
+                        max="100000"
+                        required
+                        value={form.quantity ?? ""}
+                        onChange={(e) =>
+                          val("quantity", e.target.value ? +e.target.value : null)
+                        }
+                      />
+                    )}
+                    <select
+                      aria-label="Quantity unit"
+                      value={byMeasure && formPack ? "measure" : "pack"}
+                      disabled={!formPack}
+                      onChange={(e) => {
+                        const measure = e.target.value === "measure";
+                        setByMeasure(measure);
+                        if (measure && formPack)
+                          setMeasureText(form.quantity ? String(+(form.quantity * formPack.amount).toFixed(3)) : "");
+                      }}
+                    >
+                      <option value="pack">{formStock ? packNoun(formStock.pack, 2) : "packs"}</option>
+                      {formPack && <option value="measure">{formPack.unit}</option>}
+                    </select>
+                  </div>
+                  {formStock && form.quantity ? (
+                    <small className="qty-hint">
+                      {form.mode === "target"
+                        ? `Order enough to have ${packCount(formStock.pack, form.quantity)} in stock (now ${packCount(formStock.pack, formStock.stock)}).`
+                        : `${packCount(formStock.pack, form.quantity)} of ${formStock.pack}` +
+                          (packTotal(formStock.pack, form.quantity) ? ` = ${packTotal(formStock.pack, form.quantity)}` : "")}
+                      {formPack && measured > 0 && measured !== form.quantity * formPack.amount
+                        ? ` (rounded up from ${+measured.toFixed(3)} ${formPack.unit}; orders are whole ${packNoun(formStock.pack, 2)})`
+                        : ""}
+                    </small>
+                  ) : null}
+                </div>
                 <label>
                   Delivery deadline
                   <input
@@ -310,8 +452,11 @@ export function Workflow({
                 {Object.entries({
                   Supplier: order.payload.supplier,
                   Item: stock ? stock.name + " · " + stock.pack : f.intent.sku,
-                  "Order quantity": order.payload.qty,
-                  "Current stock": stock?.stock,
+                  "Order quantity": stock
+                    ? packCount(stock.pack, order.payload.qty!) +
+                      (packTotal(stock.pack, order.payload.qty!) ? ` (${packTotal(stock.pack, order.payload.qty!)})` : "")
+                    : order.payload.qty,
+                  "Current stock": stock ? packCount(stock.pack, stock.stock) : undefined,
                   "Delivery date": dateLabel(order.payload.eta!),
                   "Total incl. fees": inr(order.payload.total!),
                 }).map(([k, v]) => (
@@ -324,7 +469,7 @@ export function Workflow({
               <div className="row-end">{outcomes(order)}</div>
               {order.received_at ? (
                 <p className="notice">
-                  Received +{order.received_qty} on{" "}
+                  Received +{stock ? packCount(stock.pack, order.received_qty!) : order.received_qty} on{" "}
                   {dateLabel(order.received_at)}
                 </p>
               ) : (

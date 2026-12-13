@@ -911,6 +911,12 @@ code {
 .bill-line { text-align: right; font-weight: 600; }
 .bill-short { grid-column: 1 / -1; color: #8c4131; }
 .bill-hint { grid-column: 1 / -1; color: #67756b; }
+.qty-hint { display: block; margin-top: 4px; font-weight: 400; color: #67756b; }
+.qty-field { display: grid; gap: 6px; align-content: start; }
+.qty-label { font-weight: 600; font-size: 14px; }
+.qty-row { display: flex; gap: 6px; }
+.qty-row input { flex: 1; min-width: 0; }
+.qty-row select { width: auto; }
 .pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; padding-top: 12px; font-size: 13px; }
 .pager .muted { margin-right: auto; }
 /* .pager is a <nav>: undo the sidebar's `nav button` look. */
@@ -1002,3 +1008,5 @@ code {
 .not-allowed { display: grid; gap: 8px; }
 .fixed-role { display: grid; gap: 6px; margin: 0; font-size: 13px; font-weight: 600; }
 .fixed-role strong { padding: 9px 0; font-weight: 500; }
+.new-item { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px 12px; margin: 0; padding: 10px 12px; border: 1px solid #dce2d8; border-radius: 9px; }
+.new-item legend { padding: 0 4px; font-size: 13px; font-weight: 600; color: #52675a; }

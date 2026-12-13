@@ -67,6 +67,31 @@ export type Stock = {
   loose_unit?: string;
   loose?: number;
 };
+/** "5 kg bag" -> { amount: 5, unit: "kg", noun: "bag" }; null when the pack text has no size. */
+export function packParts(pack: string) {
+  const m = pack.trim().match(/^(\d+(?:\.\d+)?)\s*(kg|g|l|ml)\s+(.+)$/i);
+  if (!m) return null;
+  const unit = m[2].toLowerCase();
+  return { amount: Number(m[1]), unit: unit === "l" ? "L" : unit, noun: m[3] };
+}
+/** The pack's noun for a count: "bag", "bags"; "pack", "packs" when the pack text has no size. */
+export const packNoun = (pack: string, count: number) => {
+  const noun = packParts(pack)?.noun ?? "pack";
+  return count === 1 ? noun : noun + "s";
+};
+/** 50, "1 kg packet" -> "50 packets". */
+export const packCount = (pack: string, count: number) => `${count} ${packNoun(pack, count)}`;
+/** 10, "5 kg bag" -> "50 kg"; "" when the pack text has no size. Grams and ml become kg and L from 1000. */
+export function packTotal(pack: string, count: number) {
+  const p = packParts(pack);
+  if (!p) return "";
+  let amount = p.amount * count, unit = p.unit;
+  if ((unit === "g" || unit === "ml") && amount >= 1000) {
+    amount /= 1000;
+    unit = unit === "g" ? "kg" : "L";
+  }
+  return `${+amount.toFixed(3)} ${unit}`;
+}
 /** 1500, "kg" -> "1.5 kg". */
 export const measure = (amount: number, unit = "") => `${+(amount / 1000).toFixed(3)} ${unit}`.trim();
 /** Grams (or ml) on hand for an item sold loose: sealed packs plus the open one. */

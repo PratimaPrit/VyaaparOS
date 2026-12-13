@@ -262,6 +262,34 @@ test("owner invites staff from the Team tab and revokes it; staff see no Team ta
   await expect(page.getByRole("heading", {name:"Workspace overview"})).toBeVisible();
   await expect(page.getByRole("button", {name:"Team", exact:true})).toHaveCount(0);
 });
+test("owner adds a new item while ordering; staff cannot", async ({page}) => {
+  const suffix = String(Date.now()).slice(-6);
+  const name = "E2E Millet " + suffix, pack = "10 kg bag", supplier = "Local Mandi " + suffix;
+  await page.goto("/");
+  await page.getByRole("button", {name:"New order", exact:true}).click();
+  await page.getByLabel("Your request").fill("Order 50 rice by tomorrow");
+  await page.getByRole("button", {name:"Prepare plan"}).click();
+  await page.getByLabel("Item and pack").selectOption({label:"+ Add a new item…"});
+  const fields = page.getByRole("group", {name:"New item"});
+  await fields.getByLabel("Item name").fill(name);
+  await fields.getByLabel("Pack size").fill(pack);
+  await fields.getByLabel("Supplier").fill(supplier);
+  await fields.getByLabel("Price per pack (₹)").fill("250");
+  await page.getByLabel("Quantity in bags").fill("4");
+  await page.getByRole("button", {name:"Save and review"}).click();
+  const card = page.locator("section.panel", {has: page.getByRole("heading", {name:"Purchase order"})});
+  await expect(card).toContainText(supplier);
+  await expect(card).toContainText(name + " · " + pack);
+  await expect(card).toContainText("₹1,000");
+  await page.getByRole("button", {name:"Inventory", exact:true}).click();
+  await expect(page.locator("tbody tr").filter({hasText:name}).locator('td[data-label="Available"]')).toHaveText("0");
+  await actAs(page, "staff");
+  await page.getByRole("button", {name:"New order", exact:true}).click();
+  await page.getByLabel("Your request").fill("Order 50 rice by tomorrow");
+  await page.getByRole("button", {name:"Prepare plan"}).click();
+  await expect(page.getByLabel("Item and pack")).toBeVisible();
+  await expect(page.getByLabel("Item and pack").locator("option", {hasText:"Add a new item"})).toHaveCount(0);
+});
 test("admin switches merchant by merchant ID", async ({page}) => {
   await page.goto("/");
   await actAs(page, "admin");

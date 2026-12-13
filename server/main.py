@@ -4,6 +4,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -647,6 +648,53 @@ class NewStock(BaseModel):
         if (self.loose_unit is None) != (self.pack_size is None):
             raise ValueError("Set both loose_unit and pack_size, or neither.")
         return self
+
+
+class NewItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Label
+    pack: Label
+    supplier: Label
+    unit_paise: Annotated[int, Field(ge=1, le=100_000_000)]
+
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60].strip("-")
+
+
+@app.post("/api/stock/new-item", status_code=201)
+def add_item_from_order(body: NewItem, u: Annotated[dict, Depends(user)]):
+    """An owner adds an item they are ordering for the first time, with the supplier's quote.
+    The row starts at 0 stock and no selling price; editing stock rows stays admin-only."""
+    require_owner(u, "Only the shop owner can add a new item.")
+    shop = u["shop"]
+    name, pack, supplier = (" ".join(v.split()) for v in (body.name, body.pack, body.supplier))
+    sku = slug(f"{name} {pack}")
+    if not re.fullmatch(r"[a-z0-9-]{1,60}", sku):
+        raise HTTPException(422, "Use English letters or numbers in the item name or pack.")
+    row = {
+        "id": sku, "name": name, "pack": pack, "stock": 0, "threshold": 0,
+        "created_by": u["uid"], "source": "order",
+    }
+    offer_id = f"{sku}-{slug(supplier) or 'supplier'}"
+    offer = {
+        "id": offer_id, "sku": sku, "supplier": supplier, "unit_paise": body.unit_paise,
+        "fees": 0, "lead_days": 0, "capacity": 100000, "active": True, "source": "owner",
+    }
+    key = (name.casefold(), pack.casefold())
+
+    def insert(tx):
+        existing = tx.items(shop, "stock", fields=("id", "name", "pack"))
+        if any(
+            r["id"] == sku or (" ".join(r["name"].split()).casefold(), " ".join(r["pack"].split()).casefold()) == key
+            for r in existing
+        ):
+            raise HTTPException(409, f"{name} · {pack} is already in the inventory. Pick it from the list.")
+        tx.put(shop, "stock", sku, row)
+        tx.put(shop, "offers", offer_id, offer)
+        return {"stock": row, "offer": offer}
+
+    return store.run(insert)
 
 
 @app.put("/api/stock/{sku}")
