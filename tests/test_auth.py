@@ -140,6 +140,31 @@ class Api(Base):
         body = self.client.get("/api/me", headers=self.session("admin", merchant="merchant_x")).json()
         self.assertIsNone(body["merchant"])
 
+    def test_restock_is_owner_or_admin(self):
+        r = self.client.post("/api/stock/rice-1kg/restock", headers=self.session("staff"))
+        self.assertEqual((r.status_code, r.json()["detail"]), (403, "Only the shop owner can restock."))
+        self.assertEqual(self.client.post("/api/stock/rice-1kg/restock", headers=self.session("owner")).status_code, 201)
+        admin = self.session("admin", merchant=self.merchant_id("mehta"))
+        r = self.client.post("/api/stock/rice-1kg/restock", headers=admin)
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(len(self.store.run(lambda tx: tx.items("mehta", "flows"))), 1)
+
+    def test_every_route_requires_sign_in(self):
+        # Server-side enforcement never depends on the UI: no token → 401/403 on every API route
+        # except the public config and the demo-session bootstrap.
+        from fastapi.routing import APIRoute
+
+        public = {"/api/config", "/api/demo-session"}
+        for route in main.app.routes:
+            if not isinstance(route, APIRoute) or route.path in public or not route.path.startswith("/api/"):
+                continue
+            path = route.path.replace("{operation}", "approve")
+            path = re.sub(r"\{[^}]+\}", "x", path)
+            for method in route.methods:
+                with self.subTest(method=method, path=path):
+                    r = self.client.request(method, path, json={})
+                    self.assertIn(r.status_code, (401, 403), r.text)
+
     def test_merchants_and_members(self):
         admin = self.session("admin")
         rows = self.client.get("/api/merchants", headers=admin).json()
@@ -148,7 +173,13 @@ class Api(Base):
         self.store.run(lambda tx: put_member(tx, "sharma", "u1", "a@b.c", "staff"))
         url = f"/api/merchants/{self.merchant_id('sharma')}/members"
         self.assertEqual(self.client.get(url, headers=admin).json(), [{"uid": "u1", "email": "a@b.c", "role": "staff"}])
-        self.assertEqual(self.client.get(url, headers=self.session("owner")).status_code, 403)
+        r = self.client.get(url, headers=self.session("staff"))
+        self.assertEqual((r.status_code, r.json()["detail"]), (403, "Only the shop owner or the admin can manage this shop's team."))
+        # Demo owners manage their own team too (the e2e Team page relies on it).
+        self.assertEqual(self.client.get(url, headers=self.session("owner")).json()[0]["uid"], "u1")
+        invites = url.replace("/members", "/invites")
+        r = self.client.post(invites, headers=self.session("owner"), json={"email": "s@x.in", "role": "staff"})
+        self.assertEqual((r.status_code, r.json()["role"]), (201, "staff"))
         r = self.client.post(url, headers=admin, json={"email": "a@b.c", "role": "owner"})
         self.assertEqual(r.status_code, 404)
 
@@ -324,14 +355,18 @@ class Firebase(Base):
         url = f"/api/merchants/{merchant_id or self.merchant_id('sharma')}/invites"
         return client.post(url, headers=self.as_(self.ADMIN), json={"email": email, "role": role})
 
-    def test_invites_are_admin_only(self):
+    TEAM_ONLY = "Only the shop owner or the admin can manage this shop's team."
+
+    def test_admin_invites_and_staff_cannot(self):
         client = self.api(self.ADMIN)
         url = f"/api/merchants/{self.merchant_id('sharma')}/invites"
-        self.store.run(lambda tx: put_member(tx, "sharma", "o1", "o@x.in", "owner"))
-        owner_claims = {"uid": "o1", "email": "o@x.in", "merchant": self.merchant_id("sharma")}
-        owner = self.as_(owner_claims)
-        self.assertEqual(client.post(url, headers=owner, json={"email": "a@b.in", "role": "staff"}).status_code, 403)
-        self.assertEqual(client.get(url, headers=owner).status_code, 403)
+        self.store.run(lambda tx: put_member(tx, "sharma", "s1", "s@x.in", "staff"))
+        staff_claims = {"uid": "s1", "email": "s@x.in", "merchant": self.merchant_id("sharma")}
+        r = client.post(url, headers=self.as_(staff_claims), json={"email": "a@b.in", "role": "staff"})
+        self.assertEqual((r.status_code, r.json()["detail"]), (403, self.TEAM_ONLY))
+        self.assertEqual(client.get(url, headers=self.as_(staff_claims)).status_code, 403)
+        members = url.replace("/invites", "/members")
+        self.assertEqual(client.get(members, headers=self.as_(staff_claims)).status_code, 403)
         r = self.invite(client, " Guest@X.in ")
         self.assertEqual(r.status_code, 201, r.text)
         invite = r.json()
@@ -345,13 +380,52 @@ class Firebase(Base):
             datetime.fromisoformat(invite["expires"]) - datetime.fromisoformat(invite["created"]),
             timedelta(days=7),
         )
-        self.assertEqual(client.delete(f"{url}/{invite['id']}", headers=self.as_(owner_claims)).status_code, 403)
+        self.assertEqual(client.delete(f"{url}/{invite['id']}", headers=self.as_(staff_claims)).status_code, 403)
         self.assertEqual(client.get(url, headers=self.as_(self.ADMIN)).json(), [invite])
         r = client.delete(f"{url}/{invite['id']}", headers=self.as_(self.ADMIN))
         self.assertEqual((r.status_code, r.json()["status"]), (200, "revoked"))
         missing = "merchant_00000000-0000-4000-8000-000000000000"
         self.assertEqual(self.invite(client, merchant_id=missing).status_code, 404)
         self.assertEqual(self.invite(client, "not-an-email").status_code, 422)
+
+    def test_owner_manages_own_team(self):
+        client = self.api(self.ADMIN)
+        seed(self.store, "mehta")
+        sharma, mehta = self.merchant_id("sharma"), self.merchant_id("mehta")
+        self.store.run(lambda tx: put_member(tx, "sharma", "o1", "o@x.in", "owner"))
+        owner = {"uid": "o1", "email": "o@x.in", "merchant": sharma}
+        url = f"/api/merchants/{sharma}"
+        r = client.get(url + "/members", headers=self.as_(owner))
+        self.assertEqual(r.json(), [{"uid": "o1", "email": "o@x.in", "role": "owner"}])
+        r = client.post(url + "/invites", headers=self.as_(owner), json={"email": "new@x.in", "role": "staff"})
+        self.assertEqual(r.status_code, 201, r.text)
+        invite = r.json()
+        self.assertEqual((invite["role"], invite["invited_by"], invite["merchant"]), ("staff", "o1", sharma))
+        self.assertEqual([i["id"] for i in client.get(url + "/invites", headers=self.as_(owner)).json()], [invite["id"]])
+        r = client.post(url + "/invites", headers=self.as_(owner), json={"email": "boss@x.in", "role": "owner"})
+        self.assertEqual((r.status_code, r.json()["detail"]), (403, "Only the admin can invite another owner."))
+        r = client.delete(f"{url}/invites/{invite['id']}", headers=self.as_(owner))
+        self.assertEqual((r.status_code, r.json()["status"]), (200, "revoked"))
+        # Direct add stays admin-only.
+        r = client.post(url + "/members", headers=self.as_(owner), json={"email": "new@x.in", "role": "staff"})
+        self.assertEqual(r.status_code, 403)
+        # Another merchant, real or not, gets the same 403.
+        unknown = "merchant_00000000-0000-4000-8000-000000000000"
+        for other in (mehta, unknown):
+            base = f"/api/merchants/{other}"
+            with self.subTest(other=other):
+                for method, path, body in (
+                    ("GET", "/members", None),
+                    ("GET", "/invites", None),
+                    ("POST", "/invites", {"email": "x@x.in", "role": "staff"}),
+                    ("DELETE", f"/invites/{invite['id']}", None),
+                ):
+                    r = client.request(method, base + path, headers=self.as_(owner), json=body)
+                    self.assertEqual((r.status_code, r.json()["detail"]), (403, self.TEAM_ONLY))
+        self.assertEqual(self.store.run(lambda tx: tx.items("mehta", "members")), [])
+        # The admin is unchanged: owner invites anywhere, unknown merchant 404.
+        self.assertEqual(self.invite(client, "boss@x.in", "owner", mehta).status_code, 201)
+        self.assertEqual(client.get(f"/api/merchants/{unknown}/invites", headers=self.as_(self.ADMIN)).status_code, 404)
 
     def test_member_cannot_be_invited_again(self):
         client = self.api(self.ADMIN)

@@ -207,8 +207,20 @@ export function AdminPanel({
           </div>
         )}
       </section>
-      {current && <Invites key={"invites-" + current.id} merchant={current} emails={emails} />}
-      {current && <Members key={current.id} merchant={current} />}
+      {current && <Team key={current.id} merchant={current} admin emails={emails} />}
+    </>
+  );
+}
+
+/**
+ * A merchant's people: email invitations and members. The admin (Admin tab) may invite owners and
+ * add existing accounts directly; an owner (Team tab) invites staff only.
+ */
+export function Team({ merchant, admin, emails }: { merchant: Merchant; admin: boolean; emails: boolean }) {
+  return (
+    <>
+      <Invites merchant={merchant} admin={admin} emails={emails} />
+      <Members merchant={merchant} admin={admin} />
     </>
   );
 }
@@ -221,7 +233,7 @@ const inviteStatus: Record<Invite["status"], [label: string, badge: string]> = {
 };
 
 /** Email invitations: the invitee joins on first sign-in through the emailed Firebase link. */
-function Invites({ merchant, emails }: { merchant: Merchant; emails: boolean }) {
+function Invites({ merchant, admin, emails }: { merchant: Merchant; admin: boolean; emails: boolean }) {
   const path = "merchants/" + encodeURIComponent(merchant.id) + "/invites";
   const [invites, setInvites] = useState<Invite[] | null>(null),
     [email, setEmail] = useState(""),
@@ -294,13 +306,20 @@ function Invites({ merchant, emails }: { merchant: Merchant; emails: boolean }) 
             onChange={(e) => setEmail(e.target.value)}
           />
         </label>
-        <label>
-          Role
-          <select value={role} onChange={(e) => setRole(e.target.value as Invite["role"])}>
-            <option value="owner">Shop owner</option>
-            <option value="staff">Shop staff</option>
-          </select>
-        </label>
+        {admin ? (
+          <label>
+            Role
+            <select value={role} onChange={(e) => setRole(e.target.value as Invite["role"])}>
+              <option value="owner">Shop owner</option>
+              <option value="staff">Shop staff</option>
+            </select>
+          </label>
+        ) : (
+          // Owners invite staff only; the role stays "staff".
+          <p className="fixed-role">
+            Role <strong>{roleLabel.staff}</strong>
+          </p>
+        )}
         <button className="primary" disabled={busy !== "" || !email.trim()}>
           {busy === "new" ? "Sending…" : "Send invite"}
         </button>
@@ -381,7 +400,7 @@ function Invites({ merchant, emails }: { merchant: Merchant; emails: boolean }) 
   );
 }
 
-function Members({ merchant }: { merchant: Merchant }) {
+function Members({ merchant, admin }: { merchant: Merchant; admin: boolean }) {
   const path = "merchants/" + encodeURIComponent(merchant.id) + "/members";
   const [members, setMembers] = useState<Member[] | null>(null),
     [loadErr, setLoadErr] = useState(""),
@@ -448,6 +467,8 @@ function Members({ merchant }: { merchant: Merchant }) {
           </table>
         </div>
       )}
+      {admin && (
+      <>
       <form
         className="member-form"
         aria-label="Add member"
@@ -480,6 +501,8 @@ function Members({ merchant }: { merchant: Merchant }) {
       <p className="muted member-hint">
         The person must have signed in once (with Google or email) before you can add them.
       </p>
+      </>
+      )}
       {err && (
         <p className="supplier-error" role="alert">
           {err}

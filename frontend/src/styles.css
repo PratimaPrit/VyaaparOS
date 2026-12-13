@@ -999,3 +999,6 @@ code {
 .two-step .link, .switch-mode { justify-self: start; padding: 4px 0; border: 0; background: none; }
 .switch-mode { margin-top: 16px; }
 .startup label small { font-weight: 400; }
+.not-allowed { display: grid; gap: 8px; }
+.fixed-role { display: grid; gap: 6px; margin: 0; font-size: 13px; font-weight: 600; }
+.fixed-role strong { padding: 9px 0; font-weight: 500; }

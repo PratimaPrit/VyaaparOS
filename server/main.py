@@ -397,8 +397,25 @@ class NewInvite(BaseModel):
     role: Literal["owner", "staff"]
 
 
+TEAM_ONLY = "Only the shop owner or the admin can manage this shop's team."
+
+
+def team(merchant_id: str, who: Annotated[dict, Depends(identity)]):
+    """The admin (any merchant) or an owner of this merchant. An owner naming another merchant gets
+    the same 403 as staff, so it never learns whether that merchant exists."""
+    if who["role"] == "admin":
+        return who
+    if who["role"] == "owner":
+        entry = store.run(lambda tx: merchant(tx, merchant_id))
+        if entry and entry["shop"] == who["shop"]:
+            return who
+    raise HTTPException(403, TEAM_ONLY)
+
+
 @app.post("/api/merchants/{merchant_id}/invites", status_code=201)
-def create_invite(merchant_id: str, body: NewInvite, who: Annotated[dict, Depends(admin)]):
+def create_invite(merchant_id: str, body: NewInvite, who: Annotated[dict, Depends(team)]):
+    if body.role == "owner":
+        require_admin(who, "Only the admin can invite another owner.")
     email = body.email.strip().lower()
     at = now()
 
@@ -431,7 +448,7 @@ def create_invite(merchant_id: str, body: NewInvite, who: Annotated[dict, Depend
 
 
 @app.get("/api/merchants/{merchant_id}/invites")
-def list_invites(merchant_id: str, who: Annotated[dict, Depends(admin)]):
+def list_invites(merchant_id: str, who: Annotated[dict, Depends(team)]):
     merchant_shop(merchant_id)
     at = now()
     rows = store.run(lambda tx: tx.items(PLATFORM, "invites"))
@@ -443,7 +460,7 @@ def list_invites(merchant_id: str, who: Annotated[dict, Depends(admin)]):
 
 
 @app.delete("/api/merchants/{merchant_id}/invites/{invite_id}")
-def revoke_invite(merchant_id: str, invite_id: str, who: Annotated[dict, Depends(admin)]):
+def revoke_invite(merchant_id: str, invite_id: str, who: Annotated[dict, Depends(team)]):
     def revoke(tx):
         invite = tx.get(PLATFORM, "invites", invite_id)
         if not invite or invite["merchant"] != merchant_id:
@@ -496,7 +513,7 @@ def accept_invite(who: Annotated[dict, Depends(signed_in)]):
 
 
 @app.get("/api/merchants/{merchant_id}/members")
-def list_members(merchant_id: str, who: Annotated[dict, Depends(admin)]):
+def list_members(merchant_id: str, who: Annotated[dict, Depends(team)]):
     shop = merchant_shop(merchant_id)
     rows = store.run(lambda tx: tx.items(shop, "members"))
     return sorted(
@@ -675,6 +692,7 @@ def add_stock(body: NewStock, u: Annotated[dict, Depends(user)]):
 
 @app.post("/api/stock/{sku}/restock", status_code=201)
 def restock(sku: str, u: Annotated[dict, Depends(user)]):
+    require_owner(u, "Only the shop owner can restock.")
     product = store.run(lambda tx: tx.get(u["shop"], "stock", sku))
     if not product:
         raise HTTPException(404, "Stock item not found.")

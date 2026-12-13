@@ -239,6 +239,29 @@ test("admin invites by email, sees the invite pending, then revokes it", async (
   await expect(row.getByText("Revoked", {exact:true})).toBeVisible();
   await expect(row.getByRole("button", {name:"Revoke invite to " + email})).toHaveCount(0);
 });
+test("owner invites staff from the Team tab and revokes it; staff see no Team tab", async ({page}) => {
+  const email = `staff-${Date.now()}@example.com`;
+  await page.goto("/");
+  await expect(page.getByRole("button", {name:"Admin", exact:true})).toHaveCount(0);
+  await page.getByRole("button", {name:"Team", exact:true}).click();
+  await expect(page.getByRole("heading", {name:"Team", exact:true})).toBeVisible();
+  await expect(page.getByRole("heading", {name:"Members of Sharma Kirana Store"})).toBeVisible();
+  const form = page.getByRole("form", {name:"Invite by email"});
+  await expect(form.getByRole("combobox")).toHaveCount(0);
+  await expect(form.getByText("Shop staff", {exact:true})).toBeVisible();
+  await expect(page.getByRole("form", {name:"Add member"})).toHaveCount(0);
+  await form.getByLabel("Email").fill(email);
+  await form.getByRole("button", {name:"Send invite"}).click();
+  await expect(page.getByRole("status").filter({hasText:"Invite saved (email sending needs Firebase sign-in)"})).toBeVisible();
+  const row = page.getByRole("table", {name:"Invitations to Sharma Kirana Store"}).locator("tr", {hasText:email});
+  await expect(row.getByText("Pending", {exact:true})).toBeVisible();
+  await expect(row.getByText("Shop staff", {exact:true})).toBeVisible();
+  await row.getByRole("button", {name:"Revoke invite to " + email}).click();
+  await expect(row.getByText("Revoked", {exact:true})).toBeVisible();
+  await actAs(page, "staff");
+  await expect(page.getByRole("heading", {name:"Workspace overview"})).toBeVisible();
+  await expect(page.getByRole("button", {name:"Team", exact:true})).toHaveCount(0);
+});
 test("admin switches merchant by merchant ID", async ({page}) => {
   await page.goto("/");
   await actAs(page, "admin");

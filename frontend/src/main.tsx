@@ -17,6 +17,7 @@ import {
   ReceiptText,
   Search,
   ShieldCheck,
+  Users,
   ShoppingBag,
   Store,
   Workflow as Route,
@@ -53,15 +54,16 @@ import { OverdueDetails } from "./OverdueDetails";
 import { SupplierQuotes } from "./Suppliers";
 import { Billing } from "./Billing";
 import { Paged } from "./Paged";
-import { AdminPanel, MerchantSwitcher } from "./Admin";
+import { AdminPanel, MerchantSwitcher, Team } from "./Admin";
 import { AddItem, StockEditor } from "./StockEdit";
 import "./styles.css";
-type View = "Overview" | "Workflows" | "Inventory" | "Billing" | "Admin";
+type View = "Overview" | "Workflows" | "Inventory" | "Billing" | "Team" | "Admin";
 const tabs = [
   { name: "Overview", label: "Overview", icon: LayoutDashboard },
   { name: "Workflows", label: "Orders", icon: GitBranch },
   { name: "Inventory", label: "Inventory", icon: Boxes },
   { name: "Billing", label: "Billing", icon: ReceiptText },
+  { name: "Team", label: "Team", icon: Users },
   { name: "Admin", label: "Admin", icon: ShieldCheck },
 ] as const;
 const label = (v: View) => tabs.find((t) => t.name === v)!.label;
@@ -166,7 +168,7 @@ function App() {
       viewRef.current = "Admin";
       setView("Admin");
     } else {
-      if (v === "Admin" && role !== "admin") v = "Overview";
+      if ((v === "Admin" && role !== "admin") || (v === "Team" && role !== "owner")) v = "Overview";
       viewRef.current = v;
       setView(v);
       await refresh(v);
@@ -367,6 +369,16 @@ function App() {
   const needMerchant = admin && !me.merchant;
   const owner = canApprove(me.role);
   const shopName = me.merchant?.name ?? "No merchant selected";
+  /** Which views this role may open; the server enforces the same rules on every endpoint. */
+  const allowed = (v: View) =>
+    v === "Admin" ? admin : v === "Team" ? me.role === "owner" && !!me.merchant : !needMerchant;
+  // Shown instead of a view the role cannot open (stale tab, role changed); its endpoints are never called.
+  const notAllowed = (
+    <section className="panel not-allowed" role="alert">
+      <h2>Not allowed</h2>
+      <p className="muted">A {roleLabel[me.role].toLowerCase()} cannot open this page.</p>
+    </section>
+  );
   const low = data ? data.stock.filter((i) => i.stock < i.threshold) : [];
   const awaiting = data ? data.flows.filter((f) => f.status === "review").length : 0;
   function stockSaved(row: Stock, verb: string) {
@@ -433,7 +445,7 @@ function App() {
         </div>
         <div className="navlabel">Workspace</div>
         <nav>
-          {tabs.filter((t) => (t.name === "Admin" ? admin : !needMerchant)).map((t) => (
+          {tabs.filter((t) => allowed(t.name)).map((t) => (
             <button
               className={view === t.name ? "current" : ""}
               aria-current={view === t.name ? "page" : undefined}
@@ -556,7 +568,27 @@ function App() {
             </div>
           )}
           {view === "Admin" ? (
-            <AdminPanel current={me.merchant} emails={cfg?.auth === "firebase"} onOpen={switchMerchant} />
+            allowed("Admin") ? (
+              <AdminPanel current={me.merchant} emails={cfg?.auth === "firebase"} onOpen={switchMerchant} />
+            ) : (
+              notAllowed
+            )
+          ) : view === "Team" ? (
+            allowed("Team") && me.merchant ? (
+              <>
+                <div className="heading-row">
+                  <div>
+                    <div className="eyebrow">{me.merchant.name}</div>
+                    <h1>Team</h1>
+                  </div>
+                </div>
+                <Team key={me.merchant.id} merchant={me.merchant} admin={false} emails={cfg?.auth === "firebase"} />
+              </>
+            ) : (
+              notAllowed
+            )
+          ) : !allowed(view) ? (
+            notAllowed
           ) : !data ? (
             <p className="muted" role="status">Opening workspace…</p>
           ) : selectedFlow ? (
