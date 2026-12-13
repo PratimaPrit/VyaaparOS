@@ -1,8 +1,10 @@
 .venv
 .data
+.env
+.env.*
 frontend/node_modules
 frontend/dist
-__pycache__
+**/__pycache__
 *.docx
 *.log
 .git

@@ -3,6 +3,8 @@ from decimal import Decimal
 from io import BytesIO
 from xml.sax.saxutils import escape
 
+from .billing import line_total
+
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
@@ -118,12 +120,20 @@ def invoice_pdf(invoice, shop_name, today):
         rows = [["Item and pack size", "Qty", "Unit price (INR)", "Amount (INR)"]]
         total = 0
         for item in items:
-            qty, rate = item["quantity"], item["unit_paise"]
-            total += qty * rate
+            qty, rate, unit = item["quantity"], item["unit_paise"], item.get("unit")
+            subtotal = line_total(item)
+            total += subtotal
             description = [label(item["description"], 11, True)]
             if item.get("pack"):
                 description.append(label(item["pack"], 9, color=muted))
-            rows.append([description, str(qty), amount(rate), amount(qty * rate)])
+            rows.append(
+                [
+                    description,
+                    f"{qty:g} {unit}" if unit else str(qty),
+                    amount(rate) + (f" / {unit}" if unit else ""),
+                    amount(subtotal),
+                ]
+            )
         story.append(
             grid(
                 rows,
@@ -140,7 +150,7 @@ def invoice_pdf(invoice, shop_name, today):
             )
         )
         totals.append(["Invoice total", "INR " + amount(total)])
-        if invoice.get("sample") and 0 <= balance <= total:
+        if (invoice.get("sample") or invoice.get("source") == "capture") and 0 <= balance <= total:
             totals.append(
                 ["Payments / credits applied", "INR " + amount(total - balance)]
             )

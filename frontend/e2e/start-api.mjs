@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
+const port = Number(process.env.E2E_PORT || 8021);
+
 export default async function startApi() {
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const data = await mkdtemp(join(tmpdir(), "vyapaar-test-"));
@@ -15,7 +17,7 @@ export default async function startApi() {
   );
   // Closing stdin also ends the isolated API if the test runner exits unexpectedly.
   const script = `import sys, threading, uvicorn
-server = uvicorn.Server(uvicorn.Config("server.main:app", host="127.0.0.1", port=8021, log_level="warning"))
+server = uvicorn.Server(uvicorn.Config("server.main:app", host="127.0.0.1", port=${port}, log_level="warning"))
 def stop_on_eof():
     sys.stdin.read()
     server.should_exit = True
@@ -32,6 +34,7 @@ server.run()`;
       STORE: "sqlite",
       PLANNER_MODEL: "",
       LIVE_MODEL: "",
+      CAPTURE_MODEL: "",
       AGENT_ENGINE_RESOURCE: "",
     },
   });
@@ -43,9 +46,9 @@ server.run()`;
   };
   for (let i = 0; i < 150; i++) {
     if (proc.exitCode !== null)
-      throw new Error("Test API could not start on port 8021.");
+      throw new Error(`Test API could not start on port ${port}. Set E2E_PORT to a free port.`);
     try {
-      const r = await fetch("http://127.0.0.1:8021/api/config");
+      const r = await fetch(`http://127.0.0.1:${port}/api/config`);
       if (r.ok) return shutdown;
     } catch {}
     await delay(200);

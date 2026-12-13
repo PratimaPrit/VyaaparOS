@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowRight,
@@ -14,7 +14,9 @@ import {
   MessageCircle,
   Mic,
   Plus,
+  ReceiptText,
   Search,
+  ShieldCheck,
   ShoppingBag,
   Store,
   Workflow as Route,
@@ -22,39 +24,62 @@ import {
 } from "lucide-react";
 import {
   api,
+  ApiError,
+  canApprove,
+  chooseMerchant,
   Config,
   Data,
   dateLabel,
   demo,
+  emailLink,
   Flow,
   type FlowSummary,
   initAuth,
   inr,
   type Invoice,
-  login,
+  logout,
+  type Me,
+  measure,
+  merchant,
+  type Role,
+  roleLabel,
+  type Stock,
 } from "./api";
+import { forgetSignup, type Gate, SignIn } from "./SignIn";
 import { Badge, Workflow } from "./Workflow";
-import { Voice } from "./Voice";
+import { type Turn, Voice } from "./Voice";
 import { InvoicePreview } from "./InvoicePreview";
 import { OverdueDetails } from "./OverdueDetails";
+import { SupplierQuotes } from "./Suppliers";
+import { Billing } from "./Billing";
+import { Paged } from "./Paged";
+import { AdminPanel, MerchantSwitcher } from "./Admin";
+import { AddItem, StockEditor } from "./StockEdit";
 import "./styles.css";
-type View = "Overview" | "Workflows" | "Inventory" | "Receivables";
+type View = "Overview" | "Workflows" | "Inventory" | "Billing" | "Admin";
 const tabs = [
-  { name: "Overview", icon: LayoutDashboard },
-  { name: "Workflows", icon: GitBranch },
-  { name: "Inventory", icon: Boxes },
-  { name: "Receivables", icon: CircleDollarSign },
+  { name: "Overview", label: "Overview", icon: LayoutDashboard },
+  { name: "Workflows", label: "Orders", icon: GitBranch },
+  { name: "Inventory", label: "Inventory", icon: Boxes },
+  { name: "Billing", label: "Billing", icon: ReceiptText },
+  { name: "Admin", label: "Admin", icon: ShieldCheck },
 ] as const;
+const label = (v: View) => tabs.find((t) => t.name === v)!.label;
 const sample =
-  "Order 50 rice packets by tomorrow under ₹10,000 and remind customers with overdue payments.";
+  "Order 50 rice packets by tomorrow and remind customers with overdue payments.";
+const status = (e: unknown, code: number): e is ApiError =>
+  e instanceof ApiError && e.status === code;
 function App() {
   const [cfg, setCfg] = useState<Config>(),
     [data, setData] = useState<Data>(),
-    [needLogin, setNeedLogin] = useState(false),
+    [me, setMe] = useState<Me & { role: Role }>(),
+    // Set while a sign-in screen is needed (Firebase mode); null once the workspace can open.
+    [gate, setGate] = useState<Gate | null>(null),
     [err, setErr] = useState(""),
     [view, setView] = useState<View>("Overview"),
     [invoiceId, setInvoiceId] = useState<string | null>(null),
     [overdueInvoice, setOverdueInvoice] = useState<Invoice | null>(null),
+    [alertSms, setAlertSms] = useState(false),
     [selected, select] = useState<string | null>(null),
     [detail, setDetail] = useState<Flow | null>(null),
     [composer, compose] = useState(false),
@@ -64,37 +89,169 @@ function App() {
     [session, showSession] = useState(false),
     [mobile, setMobile] = useState(false),
     [search, filter] = useState(""),
-    [formErr, setFormErr] = useState("");
+    [formErr, setFormErr] = useState(""),
+    [quotesFor, showQuotes] = useState<string | null>(null),
+    [editing, setEditing] = useState<string | null>(null),
+    [adding, setAdding] = useState(false),
+    [demoRole, setDemoRole] = useState(""),
+    [stockNotice, setStockNotice] = useState("");
+  const [voiceTurns, setVoiceTurns] = useState<Turn[]>([]);
+  // True once `data` came from a `billing=true` response (rows carry items and dates).
+  const [billingLoaded, setBillingLoaded] = useState(false);
   const initial = useRef(false);
   const refreshVersion = useRef(0);
-  async function refresh() {
+  // Refs so listeners and in-flight callbacks see the latest view and auth mode.
+  const viewRef = useRef<View>("Overview");
+  const authRef = useRef("");
+  const ready = useRef(false);
+  const accountRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLDialogElement>(null);
+  async function refresh(v = viewRef.current) {
     const version = ++refreshVersion.current;
-    const overview = view !== "Receivables" && view !== "Workflows";
-    const fresh = await api<Data>("dashboard?summary=true&overview=" + overview);
-    if (version === refreshVersion.current) setData(fresh);
+    const overview = v !== "Workflows" && v !== "Billing";
+    const fresh = await api<Data>(
+      "dashboard?summary=true&overview=" + overview + (v === "Billing" ? "&billing=true" : ""),
+    );
+    if (version === refreshVersion.current) {
+      setData(fresh);
+      setBillingLoaded(v === "Billing");
+      ready.current = true;
+    }
     return fresh;
   }
-  useEffect(() => {
-    if (view === "Receivables" || view === "Workflows") {
-      void refresh().catch(e => setErr(e.message));
+  /** Cloud sessions that the API no longer accepts go back to the login screen. */
+  function fail(e: unknown) {
+    if (authRef.current === "firebase" && status(e, 401)) {
+      ready.current = false;
+      void logout().catch(() => {}).finally(() => {
+        setData(undefined);
+        setMe(undefined);
+        setErr("");
+        setGate({ kind: "login", error: e.message });
+      });
+      return;
     }
-  }, [view]);
+    setErr((e as Error).message);
+  }
+  /**
+   * Signing in: a 403 from `/api/me` is either a password sign-in without two-step
+   * verification (enroll a mobile) or no access (shown with a sign-out button).
+   */
+  function failEntry(e: unknown) {
+    if (authRef.current === "firebase" && status(e, 403))
+      setGate(
+        e.authRequired === "second-factor"
+          ? { kind: "second-factor" }
+          : { kind: "denied", message: e.message },
+      );
+    else fail(e);
+  }
+  /**
+   * Reads who is signed in, then loads view `v`. An account without a shop goes to the
+   * create-or-wait screen. An admin without a valid merchant gets the Admin view to pick one;
+   * nobody else ever sends `X-Merchant-Id`.
+   */
+  async function loadSession(v = viewRef.current) {
+    const m = await api<Me>("me");
+    const role = m.role;
+    if (role !== "admin" || !m.merchant) chooseMerchant("");
+    if (!role) {
+      setGate({ kind: "no-role", me: m });
+      return;
+    }
+    if (m.email) forgetSignup(m.email);
+    if (role === "admin" && !m.merchant) {
+      ready.current = false;
+      setData(undefined);
+      viewRef.current = "Admin";
+      setView("Admin");
+    } else {
+      if (v === "Admin" && role !== "admin") v = "Overview";
+      viewRef.current = v;
+      setView(v);
+      await refresh(v);
+    }
+    setMe({ ...m, role });
+    setGate(null);
+  }
+  /** Firebase sign-in finished: open the workspace, or show the step that is still missing. */
+  async function openSession() {
+    try {
+      await loadSession("Overview");
+    } catch (e) {
+      failEntry(e);
+    }
+  }
+  /** Admin: work in merchant `id`. Rejects with the API's message (404 for an unknown id). */
+  async function switchMerchant(id: string) {
+    const previous = merchant();
+    chooseMerchant(id);
+    let m: Me;
+    try {
+      [m] = await Promise.all([api<Me>("me"), refresh(viewRef.current)]);
+    } catch (e) {
+      chooseMerchant(previous);
+      throw e;
+    }
+    clearView();
+    setErr("");
+    setMe((s) => s && { ...s, merchant: m.merchant });
+  }
+  useEffect(() => {
+    const again = () => {
+      if (ready.current && document.visibilityState === "visible")
+        void refresh().catch(fail);
+    };
+    window.addEventListener("focus", again);
+    document.addEventListener("visibilitychange", again);
+    return () => {
+      window.removeEventListener("focus", again);
+      document.removeEventListener("visibilitychange", again);
+    };
+  }, []);
+  useEffect(() => {
+    if (!session) return;
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") showSession(false);
+    };
+    const down = (e: PointerEvent) => {
+      if (!accountRef.current?.contains(e.target as Node)) showSession(false);
+    };
+    document.addEventListener("keydown", key);
+    document.addEventListener("pointerdown", down);
+    return () => {
+      document.removeEventListener("keydown", key);
+      document.removeEventListener("pointerdown", down);
+    };
+  }, [session]);
+  useEffect(() => {
+    if (!composer) return;
+    const element = composerRef.current!;
+    element.showModal();
+    return () => element.close();
+  }, [composer]);
   useEffect(() => {
     if (initial.current) return;
     initial.current = true;
     (async () => {
       const c = await api<Config>("config");
+      authRef.current = c.auth;
       setCfg(c);
-      if (await initAuth(c)) {
+      const signedIn = await initAuth(c);
+      // An emailed invite link signs in on its own, whoever was signed in before.
+      const link = c.auth === "demo" ? null : await emailLink();
+      if (link) setGate({ kind: "email-link", email: link.email });
+      else if (signedIn) {
         try {
-          await refresh();
+          await loadSession();
         } catch (e) {
           if (c.auth !== "demo") throw e;
+          chooseMerchant("");
           await demo();
-          await refresh();
+          await loadSession();
         }
-      } else setNeedLogin(true);
-    })().catch((e) => setErr(e.message));
+      } else setGate({ kind: "login" });
+    })().catch(failEntry);
   }, []);
   useEffect(() => {
     if (!selected) return;
@@ -112,22 +269,37 @@ function App() {
     }
     void loadDetail();
     return () => { closed = true; clearTimeout(timer); };
-  }, [selected, data?.user.shop, detail?.status === "running"]);
+  }, [selected, me?.merchant?.id, detail?.status === "running"]);
   useEffect(() => {
     if (!data?.flows.some((f) => f.status === "running")) return;
-    const id = setInterval(
-      () => refresh().catch((e) => setErr(e.message)),
-      750,
-    );
+    const id = setInterval(() => refresh().catch(fail), 750);
     return () => clearInterval(id);
   }, [data]);
-  function nav(v: View) {
-    setView(v);
+  function clearView() {
     select(null);
     setDetail(null);
     filter("");
     setMobile(false);
     showSession(false);
+    setStockNotice("");
+    showQuotes(null);
+    setEditing(null);
+    setAdding(false);
+  }
+  function nav(v: View) {
+    viewRef.current = v;
+    setView(v);
+    clearView();
+    // An admin without a merchant has no shop data to load.
+    if (me?.role !== "admin" || me.merchant) void refresh(v).catch(fail);
+  }
+  async function signOut() {
+    await logout();
+    ready.current = false;
+    setData(undefined);
+    setMe(undefined);
+    setErr("");
+    setGate({ kind: "login" });
   }
   function newFlow(text = "") {
     setGoal(text);
@@ -137,23 +309,30 @@ function App() {
   }
   function open(f: FlowSummary) {
     select(f.id);
+    viewRef.current = "Workflows";
     setView("Workflows");
     setMobile(false);
+    void refresh("Workflows").catch(fail);
     filter("");
   }
   async function save() {
     setBusy(true);
     setFormErr("");
+    let f: Flow;
     try {
-      const f = await api<Flow>("flows", "POST", { goal });
-      await refresh();
-      compose(false);
-      open(f);
+      f = await api<Flow>("flows", "POST", { goal });
     } catch (e) {
       setFormErr((e as Error).message);
+      return;
     } finally {
       setBusy(false);
     }
+    // The flow exists now: close and clear the composer so a retry cannot create a second one.
+    compose(false);
+    setGoal("");
+    setVoiceTurns([]);
+    setDetail(f);
+    open(f);
   }
   const selectedFlow = detail?.id === selected ? detail : null;
   function changed(f: Flow) {
@@ -161,61 +340,48 @@ function App() {
     setData(
       (d) => d && { ...d, flows: d.flows.map((x) => (x.id === f.id ? f : x)) },
     );
-    void refresh().catch((e) => setErr(e.message));
+    void refresh().catch(fail);
   }
-  if (!data)
+  if (!me)
     return (
-      <main className="startup">
-        <img src="/mark.svg" width="52" />
-        <h1>VyapaarOS</h1>
+      <main className={"startup" + (!err && gate ? " login" : "")}>
+        <img src="/mark.svg" width="52" alt="" />
+        <h1>
+          Vyapaar<b>OS</b>
+        </h1>
         {err ? (
           <>
             <p role="alert">{err}</p>
             <button onClick={() => location.reload()}>Retry</button>
+            {cfg?.auth === "firebase" && <button onClick={() => void signOut()}>Sign out</button>}
           </>
-        ) : needLogin ? (
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              const values = new FormData(e.currentTarget);
-              try {
-                await login(
-                  String(values.get("email")),
-                  String(values.get("password")),
-                );
-                await refresh();
-              } catch (x) {
-                setFormErr((x as Error).message);
-              }
-            }}
-          >
-            <h2>Sign in to your shop</h2>
-            <label>
-              Email
-              <input name="email" type="email" required />
-            </label>
-            <label>
-              Password
-              <input name="password" type="password" required />
-            </label>
-            <button className="primary">Sign in</button>
-            {formErr}
-          </form>
+        ) : gate ? (
+          <SignIn gate={gate} onSignedIn={openSession} onSignOut={signOut} />
         ) : (
           <p>Opening workspace…</p>
         )}
       </main>
     );
-  const low = data.stock.filter((i) => i.stock < i.threshold);
-  const awaiting = data.flows.filter((f) => f.status === "review").length;
+  const admin = me.role === "admin";
+  // An admin works in no merchant until one is picked; until then only the Admin view exists.
+  const needMerchant = admin && !me.merchant;
+  const owner = canApprove(me.role);
+  const shopName = me.merchant?.name ?? "No merchant selected";
+  const low = data ? data.stock.filter((i) => i.stock < i.threshold) : [];
+  const awaiting = data ? data.flows.filter((f) => f.status === "review").length : 0;
+  function stockSaved(row: Stock, verb: string) {
+    setEditing(null);
+    setAdding(false);
+    setStockNotice(`${verb} ${row.name} ${row.pack}.`);
+    void refresh().catch(fail);
+  }
   async function restock(sku: string) {
     setBusy(true);
     try {
       const flow = await api<Flow>("stock/" + encodeURIComponent(sku) + "/restock", "POST");
       setDetail(flow);
       open(flow);
-      await refresh();
-    } catch (e) { setErr((e as Error).message); }
+    } catch (e) { fail(e); }
     finally { setBusy(false); }
   }
   function flows(list: FlowSummary[]) {
@@ -240,10 +406,10 @@ function App() {
     ) : (
       <div className="empty">
         <ClipboardList size={26} />
-        <p>{search ? "No matching workflows" : "No workflows yet"}</p>
+        <p>{search ? "No matching orders" : "No orders yet"}</p>
         {!search && (
           <button className="link" onClick={() => newFlow()}>
-            Create your first workflow <ArrowRight size={14} />
+            Place your first order <ArrowRight size={14} />
           </button>
         )}
       </div>
@@ -267,14 +433,15 @@ function App() {
         </div>
         <div className="navlabel">Workspace</div>
         <nav>
-          {tabs.map((t) => (
+          {tabs.filter((t) => (t.name === "Admin" ? admin : !needMerchant)).map((t) => (
             <button
               className={view === t.name ? "current" : ""}
+              aria-current={view === t.name ? "page" : undefined}
               key={t.name}
               onClick={() => nav(t.name)}
             >
               <t.icon size={19} />
-              {t.name}
+              {t.label}
               {t.name === "Workflows" && awaiting > 0 && <i>{awaiting}</i>}
             </button>
           ))}
@@ -283,11 +450,9 @@ function App() {
           <div className="shopicon">
             <Store size={19} />
           </div>
-          <div>
-            <strong>{data.shop}</strong>
-            <small>
-              {data.user.role === "owner" ? "Shop owner" : "Shop staff"}
-            </small>
+          <div className="side-merchant">
+            <strong>{shopName}</strong>
+            <small>{roleLabel[me.role]}</small>
           </div>
         </div>
       </aside>
@@ -303,39 +468,38 @@ function App() {
             </button>
             <span className="muted">Workspace</span>
             <ChevronRight size={14} />
-            <strong>{view}</strong>
+            <strong>{label(view)}</strong>
           </div>
-          <div className="account-wrap">
-            <button className="account" onClick={() => showSession(!session)}>
+          {admin && <MerchantSwitcher current={me.merchant} onSwitch={switchMerchant} />}
+          <div className="account-wrap" ref={accountRef}>
+            <button
+              className="account"
+              aria-expanded={session}
+              onClick={() => {
+                setDemoRole("");
+                showSession(!session);
+              }}
+            >
               <span className="avatar">
-                {data.shop
+                {(me.merchant?.name ?? roleLabel[me.role])
                   .split(" ")
                   .slice(0, 2)
                   .map((s) => s[0])
                   .join("")}
               </span>
-              <span>{data.shop}</span>
+              <span>{me.merchant?.name ?? roleLabel[me.role]}</span>
               <ChevronDown size={14} />
             </button>
             {session && (
               <section className="session">
                 <strong>
-                  {cfg?.auth === "demo" ? "Demo session" : "Shop account"}
+                  {cfg?.auth === "demo" ? "Demo session" : me.email || "Signed in"}
                 </strong>
                 <small>
-                  {data.user.role} · {data.user.shop}
+                  {roleLabel[me.role]} · {shopName}
                 </small>
                 {cfg?.auth === "firebase" && (
-                  <button
-                    onClick={async () => {
-                      const { getAuth, signOut } =
-                        await import("firebase/auth");
-                      await signOut(getAuth());
-                      location.reload();
-                    }}
-                  >
-                    Sign out
-                  </button>
+                  <button onClick={() => void signOut()}>Sign out</button>
                 )}
                 {cfg?.auth === "demo" && (
                   <form
@@ -343,29 +507,38 @@ function App() {
                       e.preventDefault();
                       const fd = new FormData(e.currentTarget);
                       try {
+                        chooseMerchant("");
                         await demo(
-                          String(fd.get("shop")),
+                          String(fd.get("shop") ?? "sharma"),
                           String(fd.get("role")),
                         );
-                        await refresh();
-                        nav("Overview");
+                        clearView();
+                        setDemoRole("");
+                        await loadSession("Overview");
                       } catch (x) {
-                        setErr((x as Error).message);
+                        fail(x);
                       }
                     }}
                   >
-                    <label>
-                      Shop
-                      <select name="shop" defaultValue={data.user.shop}>
-                        <option value="sharma">Sharma Kirana Store</option>
-                        <option value="mehta">Mehta Wholesale</option>
-                      </select>
-                    </label>
+                    {(demoRole || me.role) !== "admin" && (
+                      <label>
+                        Shop
+                        <select name="shop" defaultValue={data?.user.shop ?? "sharma"}>
+                          <option value="sharma">Sharma Kirana Store</option>
+                          <option value="mehta">Mehta Wholesale</option>
+                        </select>
+                      </label>
+                    )}
                     <label>
                       Role
-                      <select name="role" defaultValue={data.user.role}>
+                      <select
+                        name="role"
+                        value={demoRole || me.role}
+                        onChange={(e) => setDemoRole(e.target.value)}
+                      >
                         <option>owner</option>
                         <option>staff</option>
+                        <option>admin</option>
                       </select>
                     </label>
                     <button>Switch session</button>
@@ -376,17 +549,22 @@ function App() {
           </div>
         </header>
         <div className="content">
-          {err && (
+          {err && !(view === "Billing" && !billingLoaded && !selectedFlow) && (
             <div className="error" role="alert">
               {err}
               <button onClick={() => setErr("")}>Dismiss</button>
             </div>
           )}
-          {selectedFlow ? (
+          {view === "Admin" ? (
+            <AdminPanel current={me.merchant} emails={cfg?.auth === "firebase"} onOpen={switchMerchant} />
+          ) : !data ? (
+            <p className="muted" role="status">Opening workspace…</p>
+          ) : selectedFlow ? (
             <Workflow
               key={selectedFlow.id}
               flow={selectedFlow}
               data={data}
+              channels={cfg?.channels ?? {}}
               onBack={() => nav("Workflows")}
               onChange={changed}
             />
@@ -405,11 +583,13 @@ function App() {
                       },
                     )}
                   </div>
-                  <h1>{view === "Overview" ? "Workspace overview" : view}</h1>
+                  <h1>{view === "Overview" ? "Workspace overview" : label(view)}</h1>
                 </div>
-                <button className="primary" onClick={() => newFlow()}>
-                  <Plus size={17} /> New workflow
-                </button>
+                {view !== "Billing" && (
+                  <button className="primary" onClick={() => newFlow()}>
+                    <Plus size={17} /> New order
+                  </button>
+                )}
               </div>
               {view === "Overview" ? (
                 <>
@@ -461,14 +641,16 @@ function App() {
                       {
                         title: "Overdue balance",
                         value: inr(data.overdue.balance),
-                        note: data.overdue.count + " open invoices",
+                        note:
+                          data.overdue.count +
+                          (data.overdue.count === 1 ? " overdue invoice" : " overdue invoices"),
                         icon: CircleDollarSign,
-                        view: "Receivables",
+                        view: "Billing",
                       },
                       {
                         title: "Awaiting approval",
                         value: awaiting,
-                        note: "Workflows ready for review",
+                        note: "Waiting for your approval",
                         icon: ListChecks,
                         view: "Workflows",
                       },
@@ -488,7 +670,7 @@ function App() {
                   <div className="lower">
                     <section className="panel">
                       <div className="section-title">
-                        <h2>Recent workflows</h2>
+                        <h2>Recent orders</h2>
                         <button
                           className="link"
                           onClick={() => nav("Workflows")}
@@ -503,20 +685,20 @@ function App() {
                       {[
                         {
                           icon: ShoppingBag,
-                          name: "Replenish rice stock",
-                          sub: "Compare supplier quotes",
-                          text: "Order 50 rice packets by tomorrow under ₹10,000",
+                          name: "Order rice stock",
+                          sub: "Picks the cheapest supplier",
+                          text: "Order 50 rice packets by tomorrow",
                         },
                         {
                           icon: MessageCircle,
-                          name: "Collect overdue dues",
-                          sub: "Draft customer reminders",
+                          name: "Collect udhaar",
+                          sub: "Remind customers who owe you",
                           text: "Remind customers with overdue payments",
                         },
                         {
                           icon: Route,
-                          name: "Order and send reminders",
-                          sub: "Run the combined workflow",
+                          name: "Order stock + collect udhaar",
+                          sub: "Both in one go",
                           text: sample,
                         },
                       ].map((x) => (
@@ -534,20 +716,38 @@ function App() {
                     </section>
                   </div>
                 </>
+              ) : view === "Billing" ? (
+                billingLoaded ? (
+                  <Billing key={me.merchant?.id} data={data} onChanged={refresh} onView={setInvoiceId}
+                    onAlert={i => {setAlertSms(true); setOverdueInvoice(i);}}
+                    onDetails={i => {setAlertSms(false); setOverdueInvoice(i);}} />
+                ) : err ? (
+                  <div className="error" role="alert">
+                    {err}
+                    <button onClick={() => { setErr(""); void refresh("Billing").catch(fail); }}>Retry</button>
+                  </div>
+                ) : (
+                  <p className="muted" role="status">Loading bills…</p>
+                )
               ) : (
                 <section className="panel">
                   <div className="section-title">
-                    <h2>
-                      {view === "Inventory"
-                        ? "Stock on hand"
-                        : view === "Receivables"
-                          ? "Customer invoices"
-                          : "All workflows"}
-                    </h2>
+                    <h2>{view === "Inventory" ? "Stock on hand" : "All orders"}</h2>
+                    {view === "Inventory" && admin && !adding && (
+                      <button
+                        className="add-item-toggle"
+                        onClick={() => {
+                          setStockNotice("");
+                          setAdding(true);
+                        }}
+                      >
+                        <Plus size={15} /> Add item
+                      </button>
+                    )}
                     <label className="search">
                       <Search size={16} />
                       <input
-                        aria-label={"Search " + view}
+                        aria-label={"Search " + label(view)}
                         placeholder="Search"
                         value={search}
                         onChange={(e) => filter(e.target.value)}
@@ -555,55 +755,75 @@ function App() {
                     </label>
                   </div>
                   {view === "Workflows" ? (
-                    flows(
-                      data.flows.filter((f) =>
+                    <Paged
+                      items={data.flows.filter((f) =>
                         (f.goal + " " + f.status)
                           .toLowerCase()
                           .includes(search.toLowerCase()),
-                      ),
-                    )
+                      )}
+                      reset={search}
+                      label="Orders"
+                    >
+                      {flows}
+                    </Paged>
                   ) : (
+                    <>
+                    {adding && (
+                      <AddItem
+                        onAdded={(row) => stockSaved(row, "Added")}
+                        onCancel={() => setAdding(false)}
+                      />
+                    )}
+                    <Paged
+                      items={data.stock.filter((s) =>
+                        (s.name + s.pack).toLowerCase().includes(search.toLowerCase()),
+                      )}
+                      reset={search}
+                      label="Inventory"
+                    >{(page) => (
                     <div className="table-scroll">
-                      <table>
+                      {stockNotice && (
+                        <p className="supplier-notice" role="status">{stockNotice}</p>
+                      )}
+                      <table className="stack-table">
                         <thead>
                           <tr>
-                            {(view === "Inventory"
-                              ? [
-                                  "Item",
-                                  "Pack size",
-                                  "Available",
-                                  "Reorder level",
-                                  "Status",
-                                ]
-                              : [
-                                  "Customer",
-                                  "Invoice",
-                                  "Due date",
-                                  "Balance",
-                                  "Status",
-                                ]
-                            ).map((s) => (
+                            {["Item", "Pack size", "Available", "Reorder level", "Status"].map((s) => (
                               <th key={s}>{s}</th>
                             ))}
                           </tr>
                         </thead>
                         <tbody>
-                          {view === "Inventory"
-                            ? data.stock
-                                .filter((s) =>
-                                  (s.name + s.pack)
-                                    .toLowerCase()
-                                    .includes(search.toLowerCase()),
-                                )
-                                .map((s) => (
-                                  <tr key={s.id}>
-                                    <td>
+                          {!data.stock.some((s) =>
+                            (s.name + s.pack).toLowerCase().includes(search.toLowerCase()),
+                          ) && (
+                            <tr>
+                              <td colSpan={5} className="muted">
+                                {search ? "No items match your search." : "No items yet."}
+                              </td>
+                            </tr>
+                          )}
+                          {page.map((s) => (
+                                  <Fragment key={s.id}>
+                                  <tr>
+                                    <td data-label="Item">
+                                      <button
+                                        className="link supplier-expand"
+                                        aria-expanded={quotesFor === s.id}
+                                        aria-label={"Supplier quotes for " + s.name + " " + s.pack}
+                                        onClick={() => showQuotes(quotesFor === s.id ? null : s.id)}
+                                      >
+                                        {quotesFor === s.id ? "▾" : "▸"}
+                                      </button>{" "}
                                       <strong>{s.name}</strong>
                                     </td>
-                                    <td>{s.pack}</td>
-                                    <td>{s.stock}</td>
-                                    <td>{s.threshold}</td>
-                                    <td>
+                                    <td data-label="Pack size">{s.pack}</td>
+                                    <td data-label="Available">
+                                      {s.stock}
+                                      {s.loose ? <small className="muted"> + {measure(s.loose, s.loose_unit)} open</small> : null}
+                                    </td>
+                                    <td data-label="Reorder level">{s.threshold}</td>
+                                    <td data-label="Status">
                                       <span
                                         className={
                                           "badge " +
@@ -616,51 +836,44 @@ function App() {
                                           ? "Low stock"
                                           : "In stock"}
                                       </span>
-                                      {s.stock < s.threshold && <button className="link restock" disabled={busy}
+                                      {owner && s.stock < s.threshold && <button className="link restock" disabled={busy}
                                         aria-label={"Restock " + s.name + " " + s.pack}
                                         onClick={() => restock(s.id)}>Restock</button>}
+                                      {admin && <button className="link restock"
+                                        aria-expanded={editing === s.id}
+                                        aria-label={"Edit " + s.name + " " + s.pack}
+                                        onClick={() => {
+                                          setStockNotice("");
+                                          setEditing(editing === s.id ? null : s.id);
+                                        }}>Edit</button>}
                                     </td>
                                   </tr>
-                                ))
-                            : data.invoices
-                                .filter((i) =>
-                                  (i.name + i.id)
-                                    .toLowerCase()
-                                    .includes(search.toLowerCase()),
-                                )
-                                .map((i) => (
-                                  <tr key={i.id}>
-                                    <td>
-                                      <strong>{i.name}</strong>
-                                    </td>
-                                    <td>
-                                      <button
-                                        className="invoice-number"
-                                        aria-label={"View invoice " + i.id}
-                                        onClick={() => setInvoiceId(i.id)}
-                                      >
-                                        {i.id}
-                                      </button>
-                                    </td>
-                                    <td>{dateLabel(i.due)}</td>
-                                    <td>{inr(i.balance)}</td>
-                                    <td>
-                                      {i.balance > 0 && i.due < data.today ? (
-                                        <button className="badge review overdue-button"
-                                          aria-label={"Overdue details for " + i.id}
-                                          aria-haspopup="dialog"
-                                          onClick={() => setOverdueInvoice(i)}>
-                                          Overdue
-                                        </button>
-                                      ) : (
-                                        <span className="badge">{i.balance <= 0 ? "Settled" : "Open"}</span>
-                                      )}
-                                    </td>
-                                  </tr>
+                                  {admin && editing === s.id && (
+                                    <StockEditor
+                                      row={s}
+                                      colSpan={5}
+                                      onSaved={(row) => stockSaved(row, "Saved")}
+                                      onCancel={() => setEditing(null)}
+                                    />
+                                  )}
+                                  {quotesFor === s.id && (
+                                    <SupplierQuotes
+                                      sku={s.id}
+                                      admin={admin}
+                                      colSpan={5}
+                                      onChanged={(msg) => {
+                                        setStockNotice(msg);
+                                        void refresh().catch(fail);
+                                      }}
+                                    />
+                                  )}
+                                  </Fragment>
                                 ))}
                         </tbody>
                       </table>
                     </div>
+                    )}</Paged>
+                    </>
                   )}
                 </section>
               )}
@@ -672,30 +885,29 @@ function App() {
         <InvoicePreview
           key={invoiceId}
           id={invoiceId}
-          onClose={() => setInvoiceId(null)}
+          // A replaced dialog's late close event must not close its successor.
+          onClose={() => setInvoiceId((c) => (c === invoiceId ? null : c))}
         />
       )}
-      {overdueInvoice && (
-        <OverdueDetails invoice={overdueInvoice} today={data.today} owner={data.user.role === "owner"}
-          onSaved={() => {void refresh().catch(e => setErr(e.message));}}
+      {overdueInvoice && data && (
+        <OverdueDetails key={overdueInvoice.id} invoice={overdueInvoice} today={data.today}
+          owner={owner} sms={alertSms}
+          onSaved={() => {void refresh().catch(fail);}}
           onReview={f => {setOverdueInvoice(null); setDetail(f); open(f);}}
-          onClose={() => setOverdueInvoice(null)} />
+          onClose={() => setOverdueInvoice(c => (c?.id === overdueInvoice.id ? null : c))} />
       )}
       {composer && (
-        <div
-          className="overlay"
-          onKeyDown={(e) => {
-            if (e.key === "Escape" && !busy) compose(false);
-          }}
-        >
-          <section
-            className="dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label="New workflow"
+          <dialog
+            ref={composerRef}
+            className="dialog composer"
+            aria-label="New order"
+            onCancel={(e) => {
+              e.preventDefault();
+              if (!busy) compose(false);
+            }}
           >
             <div className="section-title">
-              <h2>New workflow</h2>
+              <h2>New order</h2>
               <button
                 aria-label="Close"
                 disabled={busy}
@@ -704,10 +916,7 @@ function App() {
                 <X size={18} />
               </button>
             </div>
-            <p>
-              Speak or type a request. You can review every action before
-              approval.
-            </p>
+            <p>Say or type what you need, how much, and by when.</p>
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -722,7 +931,7 @@ function App() {
                   maxLength={2500}
                   rows={4}
                   value={goal}
-                  placeholder="Order 50 rice packets by tomorrow under ₹10,000…"
+                  placeholder="Order 50 rice packets by tomorrow…"
                   onChange={(e) => setGoal(e.target.value)}
                 />
               </label>
@@ -731,8 +940,11 @@ function App() {
                   live={!!cfg?.live}
                   lang={lang}
                   onText={(s) =>
-                    setGoal((g) => (g + " " + s).trim().slice(0, 2500))
+                    setGoal((g) =>
+                      (g + s).replace(/\s+/g, " ").trimStart().slice(0, 2500),
+                    )
                   }
+                  onTurns={setVoiceTurns}
                   onError={setFormErr}
                 />
                 {!cfg?.live && (
@@ -746,6 +958,16 @@ function App() {
                   </select>
                 )}
               </div>
+              {voiceTurns.length > 0 && (
+                <ol className="voice-log" aria-label="Voice conversation" aria-live="polite">
+                  {voiceTurns.map((t, i) => (
+                    <li key={i} className={t.who}>
+                      <span>{t.who === "you" ? "You" : "Assistant"}</span>
+                      {t.text}
+                    </li>
+                  ))}
+                </ol>
+              )}
               <button
                 type="button"
                 className="link"
@@ -765,8 +987,7 @@ function App() {
                 </button>
               </div>
             </form>
-          </section>
-        </div>
+          </dialog>
       )}
     </div>
   );

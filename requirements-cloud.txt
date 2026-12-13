@@ -3,3 +3,5 @@ firebase-admin>=6.6,<8
 google-adk>=1.14,<3
 google-cloud-aiplatform[agent_engines,adk]>=1.110,<2
 google-genai>=1.36,<3
+google-cloud-storage>=2.18,<4
+google-cloud-logging>=3.11,<4

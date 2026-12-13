@@ -4,6 +4,8 @@ frontend/dist/
 __pycache__/
 .data/
 .env
+.env.*
+!.env.example
 *.log
 playwright-report/
 test-results/

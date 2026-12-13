@@ -9,9 +9,9 @@ from fastapi import HTTPException
 from server.intent import interpret
 from server.seed import ZONE, seed
 from server.store import SQLiteStore
-from server.workflows import MockProvider, Workflows
+from server.workflows import Gateway, Workflows
 
-GOAL = "Order 50 rice packets by tomorrow under ₹10,000 and remind customers with overdue payments."
+GOAL = "Order 50 rice packets by tomorrow and remind customers with overdue payments."
 
 
 class Acceptance(unittest.TestCase):
@@ -50,11 +50,11 @@ class Acceptance(unittest.TestCase):
     def test_languages_and_clarification(self):
         expected = self.create()["intent"]
         for text in [
-            "कल तक ५० चावल पैकेट ₹१०००० में मंगाओ और बकाया की याद दिलाओ",
-            "Kal tak 50 chawal packets ₹10000 mein order karo aur bakaya ka reminder bhejo",
+            "कल तक ५० चावल पैकेट मंगाओ और बकाया की याद दिलाओ",
+            "Kal tak 50 chawal packets order karo aur bakaya ka reminder bhejo",
         ]:
             self.assertEqual(self.create(text)["intent"], expected)
-        f = self.create("Order 50 rice under ₹10,000 by tomorrow")
+        f = self.create("Order 50 rice by tomorrow")
         self.assertEqual(f["status"], "clarification")
         self.assertIn("Choose an item and pack size.", f["issues"])
 
@@ -66,16 +66,14 @@ class Acceptance(unittest.TestCase):
         f = self.execute(f)
         self.assertEqual(f["status"], "completed")
         self.assertEqual(len(self.receipts()), 13)
-        self.assertEqual(
-            f["intent"]["budget"] - f["actions"]["order"]["payload"]["total"], 150000
-        )
 
-    def test_budget_deadline(self):
-        self.mutate("offers", "rice-1kg-B", unit_paise=20000, fees=100)
-        self.mutate("offers", "rice-1kg-A", lead_days=2)
+    def test_deadline(self):
+        for offer in ("rice-1kg-A", "rice-1kg-B", "rice-1kg-C"):
+            self.mutate("offers", offer, lead_days=2)
         f = self.create()
         self.assertEqual(f["status"], "clarification")
         self.assertNotIn("order", f["actions"])
+        self.assertTrue(any(i.startswith("No available quote") for i in f["issues"]))
 
     def test_expired_quote(self):
         f = self.create()
@@ -116,7 +114,7 @@ class Acceptance(unittest.TestCase):
         self.approve(f)
         self.approve(f)
         k, a, _, _ = self.store.run(lambda t: self.service._claim(t, "sharma", f["id"]))
-        receipt = self.service.provider.submit(
+        receipt = self.service.gateway.submit(
             "sharma", a["key"], a["kind"], a["payload"]
         )
         self.at += timedelta(minutes=1)
@@ -127,19 +125,19 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(len(self.receipts()), 13)
 
     def test_partial_retries(self):
-        class Failing(MockProvider):
+        class Failing(Gateway):
             def submit(self, shop, key, kind, payload):
                 if payload.get("customer") in ["C-01", "C-02"]:
                     raise ConnectionRefusedError()
                 return super().submit(shop, key, kind, payload)
 
-        self.service.provider = Failing(self.store)
+        self.service.gateway = Failing(self.store)
         f = self.create()
         self.approve(f)
         f = self.execute(f)
         self.assertEqual(f["status"], "partial")
         self.assertEqual(len(self.receipts()), 11)
-        self.service.provider = MockProvider(self.store)
+        self.service.gateway = Gateway(self.store)
         self.service.update("sharma", f["id"], "owner", "retry", f["version"])
         self.assertEqual(self.execute(f)["status"], "completed")
         self.assertEqual(len(self.receipts()), 13)
@@ -153,11 +151,76 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(len(self.receipts()), 12)
 
     def test_target_stock_and_cancellation(self):
-        f = self.create("Bring stock to 50 rice packets by tomorrow under ₹10000")
+        f = self.create("Bring stock to 50 rice packets by tomorrow")
         self.assertEqual(f["actions"]["order"]["payload"]["qty"], 32)
         f = self.service.update("sharma", f["id"], "owner", "cancel", f["version"])
         self.assertEqual(f["status"], "cancelled")
         self.assertEqual(self.receipts(), [])
+
+    def stock(self, sku="rice-1kg"):
+        return self.store.run(lambda t: t.get("sharma", "stock", sku))["stock"]
+
+    def test_receive_adds_stock_once(self):
+        f = self.create("Order 50 rice packets by tomorrow")
+        with self.assertRaises(HTTPException) as early:
+            self.service.receive("sharma", f["id"], "owner", f["version"])
+        self.assertEqual(early.exception.status_code, 409)
+        self.approve(f)
+        f = self.execute(f)
+        before = self.stock()
+        f = self.service.receive("sharma", f["id"], "owner", f["version"])
+        self.assertEqual(self.stock(), before + 50)
+        order = f["actions"]["order"]
+        self.assertEqual(
+            (order["received_qty"], order["received_at"]), (50, self.at.isoformat())
+        )
+        self.assertTrue(f["events"][-1]["message"].startswith("Goods received: +50 Rice"))
+        with self.assertRaises(HTTPException) as again:
+            self.service.receive("sharma", f["id"], "owner", f["version"])
+        self.assertEqual(
+            (again.exception.status_code, again.exception.detail),
+            (409, "Goods already received."),
+        )
+        self.assertEqual(self.stock(), before + 50)
+
+    def test_uncertain_order_retry_adopts_receipt(self):
+        class Lost(Gateway):
+            def submit(self, shop, key, kind, payload):
+                receipt = super().submit(shop, key, kind, payload)
+                if kind == "order":
+                    raise RuntimeError("connection reset after commit")
+                return receipt
+
+        self.service.gateway = Lost(self.store)
+        f = self.create()
+        self.approve(f)
+        f = self.execute(f)
+        self.assertEqual(f["actions"]["order"]["status"], "uncertain")
+        self.assertEqual(f["status"], "partial")
+        stored = self.store.run(lambda t: t.items("sharma", "receipts"))
+        po = next(r for r in stored if r["kind"] == "order")
+        self.service.gateway = Gateway(self.store)
+        # Terms changing meanwhile must not re-plan a dispatched order into a second PO.
+        self.mutate("offers", "rice-1kg-B", active=False)
+        self.service.update("sharma", f["id"], "owner", "retry", f["version"])
+        f = self.execute(f)
+        self.assertEqual(f["status"], "completed")
+        self.assertEqual(f["actions"]["order"]["receipt"]["id"], po["id"])
+        orders = self.store.run(lambda t: t.items("sharma", "purchase_orders"))
+        self.assertEqual(len(orders), 1)
+
+    def test_twilio_uncertain_is_not_retried(self):
+        f = self.create()
+        self.approve(f)
+        f = self.execute(f)
+        flow = self.store.run(lambda t: t.get("sharma", "flows", f["id"]))
+        flow["actions"]["msg-C-01"].update(status="uncertain")
+        flow["actions"]["msg-C-01"]["payload"]["channel"] = "twilio"
+        flow["status"] = "partial"
+        self.store.run(lambda t: t.put("sharma", "flows", f["id"], flow))
+        with self.assertRaises(HTTPException) as no:
+            self.service.update("sharma", f["id"], "owner", "retry", f["version"])
+        self.assertEqual(no.exception.status_code, 409)
 
     def test_changed_balance_preserves_successful_order(self):
         f = self.create()

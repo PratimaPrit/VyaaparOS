@@ -1,3 +1,5 @@
+import re
+import uuid
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -25,6 +27,53 @@ CUSTOMERS = [
     "Suman Roy",
     "Rohit Malik",
 ]
+
+
+# Platform registry: tenant "_platform", kind "merchants", id = public merchant id.
+PLATFORM = "_platform"
+MERCHANT_ID = re.compile(r"^merchant_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+
+def new_merchant_id():
+    return f"merchant_{uuid.uuid4()}"
+
+
+def merchant(tx, merchant_id):
+    """The registry entry {"id", "shop", "name"} for a merchant id, or None."""
+    if not isinstance(merchant_id, str) or not MERCHANT_ID.match(merchant_id):
+        return None
+    entry = tx.get(PLATFORM, "merchants", merchant_id)
+    shop = entry and entry.get("shop")
+    # Reserved tenants ("_" prefix) are never a merchant's shop.
+    if not isinstance(shop, str) or not shop or shop.startswith("_") or "/" in shop:
+        return None
+    return entry
+
+
+def merchants(tx):
+    rows = tx.items(PLATFORM, "merchants")
+    return sorted(
+        ({"id": r["id"], "name": r["name"]} for r in rows),
+        key=lambda r: (r["name"].lower(), r["id"]),
+    )
+
+
+def put_member(tx, shop, uid, email, role):
+    member = {"uid": uid, "email": email, "role": role}
+    tx.put(shop, "members", uid, member)
+    return member
+
+
+SELLING_PRICES = {sku: price for sku, *_, price in PRODUCTS}
+# Bags the shop opens and sells loose: selling unit and grams (or ml) per sealed pack.
+LOOSE = {"rice-5kg": ("kg", 5000), "atta-5kg": ("kg", 5000)}
+
+
+def loose_fields(sku):
+    if sku not in LOOSE:
+        return {}
+    unit, size = LOOSE[sku]
+    return {"loose_unit": unit, "pack_size": size, "loose": 0}
 
 
 def now():
@@ -69,12 +118,32 @@ def sample_sale(index, due, seller):
     }
 
 
-def seed(store, shop, clock=now):
+def seed(store, shop, clock=now, name=None, merchant_id=None, samples=True):
+    """Create a shop with the demo catalog (and, with samples, demo customers and invoices), or
+    backfill an existing one. name and merchant_id default to the demo name and a new random id;
+    the options only apply when the shop is created."""
+    if shop.startswith("_") or "/" in shop:
+        raise ValueError(f"{shop!r} is a reserved tenant key.")
+
     def load(tx):
         settings = tx.get(shop, "settings", "shop")
         if settings:
-            if shop in SHOPS and not settings.get("sample_sales_version"):
-                original = {i["id"]: i for i in tx.items(shop, "invoices")}
+            # Read before any write (Firestore transactions require it).
+            stock_rows = tx.items(shop, "stock")
+            merchant_id = settings.get("merchant_id") or new_merchant_id()
+            entry = tx.get(PLATFORM, "merchants", merchant_id)
+            original = (
+                {i["id"]: i for i in tx.items(shop, "invoices")}
+                if shop in SHOPS and not settings.get("sample_sales_version")
+                else None
+            )
+            registered = {"id": merchant_id, "shop": shop, "name": settings["name"]}
+            if entry != registered:
+                tx.put(PLATFORM, "merchants", merchant_id, registered)
+            if settings.get("merchant_id") != merchant_id:
+                settings = settings | {"merchant_id": merchant_id}
+                tx.put(shop, "settings", "shop", settings)
+            if original is not None:
                 for index, name in enumerate(CUSTOMERS):
                     row = original.get(f"INV-{1001 + index}")
                     # Enrich only the original demo fixture shape. Preserve payments and real sales.
@@ -92,17 +161,29 @@ def seed(store, shop, clock=now):
                             row | sample_sale(index, row["due"], settings["name"]),
                         )
                 tx.put(shop, "settings", "shop", settings | {"sample_sales_version": 1})
+            # Backfill demo SKUs only: selling prices for bills and loose-sale fields for bags.
+            for row in stock_rows:
+                patch = {}
+                if "price" not in row and row["id"] in SELLING_PRICES:
+                    patch["price"] = SELLING_PRICES[row["id"]]
+                if "pack_size" not in row:
+                    patch |= loose_fields(row["id"])
+                if patch:
+                    tx.put(shop, "stock", row["id"], row | patch)
             return
+        merchant_id = new_id
         tx.put(
             shop,
             "settings",
             "shop",
             {
-                "name": SHOPS.get(shop, shop),
+                "name": shop_name,
                 "timezone": "Asia/Kolkata",
                 "sample_sales_version": 1,
+                "merchant_id": merchant_id,
             },
         )
+        tx.put(PLATFORM, "merchants", merchant_id, {"id": merchant_id, "shop": shop, "name": shop_name})
         for sku, name, pack, stock, threshold, price in PRODUCTS:
             tx.put(
                 shop,
@@ -114,6 +195,8 @@ def seed(store, shop, clock=now):
                     "pack": pack,
                     "stock": stock,
                     "threshold": threshold,
+                    "price": price,
+                    **loose_fields(sku),
                 },
             )
             for code, supplier, delta, days in [
@@ -137,7 +220,7 @@ def seed(store, shop, clock=now):
                         "active": True,
                     },
                 )
-        for i, name in enumerate(CUSTOMERS):
+        for i, name in enumerate(CUSTOMERS if samples else ()):
             key = f"INV-{1001 + i}"
             due = (clock().date() - timedelta(days=i + 1)).isoformat()
             tx.put(
@@ -149,9 +232,11 @@ def seed(store, shop, clock=now):
                     "customer": f"C-{i + 1:02}",
                     "name": name,
                     "due": due,
-                    **sample_sale(i, due, SHOPS.get(shop, shop)),
+                    **sample_sale(i, due, shop_name),
                     "balance": (1250 + 185 * i) * 100,
                 },
             )
 
+    shop_name = name or SHOPS.get(shop, shop)
+    new_id = merchant_id or new_merchant_id()
     store.run(load)

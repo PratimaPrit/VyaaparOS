@@ -1,8 +1,18 @@
-self.addEventListener("install", (e) =>
+// Bump CACHE whenever caching rules change; activate deletes every other cache.
+const CACHE = "vyapaar-shell-v2";
+
+self.addEventListener("install", (e) => {
+  self.skipWaiting();
+  e.waitUntil(caches.open(CACHE).then((c) => c.add("/mark.svg")));
+});
+self.addEventListener("activate", (e) =>
   e.waitUntil(
     caches
-      .open("vyapaar-shell-v1")
-      .then((c) => c.addAll(["/mark.svg", "/manifest.webmanifest"])),
+      .keys()
+      .then((keys) =>
+        Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))),
+      )
+      .then(() => self.clients.claim()),
   ),
 );
 self.addEventListener("fetch", (e) => {
@@ -13,7 +23,7 @@ self.addEventListener("fetch", (e) => {
     (u.pathname.startsWith("/assets/") || u.pathname === "/mark.svg")
   ) {
     e.respondWith(
-      caches.open("vyapaar-shell-v1").then(
+      caches.open(CACHE).then(
         async (c) =>
           (await c.match(e.request)) ||
           fetch(e.request).then((r) => {

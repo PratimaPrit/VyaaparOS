@@ -3,13 +3,14 @@ import hashlib
 import logging
 import uuid
 from collections import defaultdict
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 from fastapi import HTTPException
 
+from . import notify
 from .intent import Intent
+from .observability import audit
 from .seed import now
-from .sms import invoice_message, phone_number, send_twilio, sms_mode, twilio_settings
 
 log = logging.getLogger("vyapaar.workflow")
 FINAL = {"submitted", "skipped", "delivered"}
@@ -20,14 +21,32 @@ def money(paise):
     return f"₹{paise / 100:,.2f}".removesuffix(".00")
 
 
-def event(flow, at, actor, message):
+def event(flow, at, actor, message, *, shop):
     flow["events"].append({"at": at.isoformat(), "actor": actor, "message": message})
+    audit(
+        shop=shop,
+        flow=flow["id"],
+        seq=len(flow["events"]) - 1,
+        actor=actor,
+        message=message,
+        at=at.isoformat(),
+    )
+
+
+def confirmable(a):
+    """Whether a receipt lookup settles a lost outcome: orders and confirmable channels."""
+    return a["kind"] == "order" or notify.get(a["payload"]["channel"]).confirmable
+
+
+def reconcilable(a):
+    """An uncertain action that can be reconciled automatically."""
+    return a["status"] == "uncertain" and confirmable(a)
 
 
 def find(tx, shop, key):
     f = tx.get(shop, "flows", key)
     if not f:
-        raise HTTPException(404, "Workflow not found.")
+        raise HTTPException(404, "This order or reminder was not found.")
     return f
 
 
@@ -64,7 +83,8 @@ FLOW_FIELDS = ("id", "goal", "created", "version", "status")
 
 def overdue(tx, shop, at, customer=None):
     groups = defaultdict(list)
-    for inv in tx.items(shop, "invoices", fields=INVOICE_FIELDS, customer=customer):
+    rows = tx.items(shop, "invoices", fields=INVOICE_FIELDS + ("phone",), customer=customer)
+    for inv in rows:
         if inv["balance"] > 0 and inv["due"] < at.date().isoformat():
             groups[inv["customer"]].append(inv)
     return groups
@@ -85,6 +105,19 @@ def reminder(rows, custom=None):
     }
 
 
+def invoice_message(row, seller):
+    balance = f"{row['balance'] / 100:,.2f}".removesuffix(".00")
+    due = date.fromisoformat(row["due"]).strftime("%d %b %Y")
+    return (
+        f"Hello {row['name']}, INR {balance} is outstanding on invoice {row['id']} "
+        f"from {seller}, due {due}. Please arrange payment. Thank you."
+    )
+
+
+def customer_phone(rows):
+    return next((r["phone"] for r in rows if r.get("phone")), "")
+
+
 def sms_preview(tx, shop, invoice_id, at):
     row = tx.get(shop, "invoices", invoice_id)
     if row is None:
@@ -94,8 +127,9 @@ def sms_preview(tx, shop, invoice_id, at):
         "invoice": {k: row[k] for k in INVOICE_FIELDS},
         "phone": row.get("phone") or "",
         "text": invoice_message(row, settings.get("name", shop)),
-        "eligible": row["balance"] > 0 and row["due"] < at.date().isoformat(),
-        "mode": sms_mode(),
+        # Due today is already alertable: an unpaid counter bill is due the day it is issued.
+        "eligible": row["balance"] > 0 and row["due"] <= at.date().isoformat(),
+        "channel": notify.active().info(),
     }
 
 
@@ -111,7 +145,7 @@ def build_sms(tx, shop, f, at):
         "due": row["due"],
         "text": preview["text"],
         "phone": preview["phone"] or scope["phone"],
-        "channel": scope["mode"],
+        "channel": scope["channel"],
     }
     f["actions"] = {
         "sms": {
@@ -139,6 +173,7 @@ def build(tx, shop, f, at):
     spec = f["intent"]
     actions = {}
     issues = []
+    f["note"] = ""
 
     def add(key, kind, payload):
         prev = f["actions"].get(key)
@@ -155,13 +190,12 @@ def build(tx, shop, f, at):
             }
 
     if not (spec["purchase"] or spec["reminders"]):
-        issues.append("Choose a purchase, overdue reminders, or both.")
+        issues.append("Choose a stock order, udhaar reminders, or both.")
     if spec["purchase"] and f["actions"].get("order", {}).get("status") not in LOCKED:
         product = tx.get(shop, "stock", spec["sku"]) if spec["sku"] else None
         for ok, msg in [
             (product, "Choose an item and pack size."),
             (spec["quantity"], "Enter the quantity."),
-            (spec["budget"] is not None, "Set the maximum total budget."),
             (spec["deadline"], "Choose a delivery date."),
         ]:
             if not ok:
@@ -174,27 +208,35 @@ def build(tx, shop, f, at):
             )
             if qty:
                 candidates = quotes(tx, shop, spec["sku"], qty, at)
-                eligible = [
-                    q
-                    for q in candidates
-                    if q["total"] <= spec["budget"] and q["eta"] <= spec["deadline"]
-                ]
+                eligible = [q for q in candidates if q["eta"] <= spec["deadline"]]
                 if eligible:
                     add("order", "order", eligible[0])
                 else:
                     issues.append(
-                        "No available quote meets the quantity, budget and delivery date. Revise a constraint."
+                        "No available quote meets the quantity and delivery date. Revise a constraint."
                     )
             else:
                 f["note"] = "The current stock already meets the target."
     if spec["reminders"]:
+        channel = notify.active()
+        unreachable = []
         for customer, rows in sorted(overdue(tx, shop, at).items()):
             if customer in f["excluded"]:
                 continue
-            add(
-                "msg-" + customer,
-                "reminder",
-                reminder(rows, f["messages"].get(customer)),
+            payload = reminder(rows, f["messages"].get(customer)) | {
+                "channel": channel.name
+            }
+            if channel.address_field:
+                # Only the phone is read: other address kinds need their own customer field.
+                payload[channel.address_field] = customer_phone(rows)
+                if not payload[channel.address_field]:
+                    unreachable.append(payload["name"])
+                    continue
+            add("msg-" + customer, "reminder", payload)
+        if unreachable:
+            f["note"] = (
+                f"No mobile number for {', '.join(unreachable)}, so no "
+                f"{channel.medium} reminder is planned for them."
             )
     for k, a in f["actions"].items():
         if a["status"] in LOCKED:
@@ -213,21 +255,27 @@ def build(tx, shop, f, at):
     f["version"] += 1
 
 
-class MockProvider:
-    """Durable demo provider for purchases and reminders."""
+class Gateway:
+    """Hands approved actions to the outside world: purchase orders to the
+    (simulated) supplier desk, reminders to the notifier. Receipts are keyed by
+    the action's idempotency key."""
 
-    def __init__(self, store):
+    def __init__(self, store, notifier=None):
         self.store = store
+        self.notifier = notifier or notify.Notifier(store)
 
     def lookup(self, shop, key):
         return self.store.run(lambda tx: tx.get(shop, "receipts", key))
 
     def submit(self, shop, key, kind, payload):
-        def send(tx):
+        if kind == "reminder":
+            return self.notifier.send(shop, key, kind, payload)
+
+        def place(tx):
             existing = tx.get(shop, "receipts", key)
             if existing:
                 return existing
-            ref = ("PO" if kind == "order" else "MSG") + "-" + key[:10].upper()
+            ref = "PO-" + key[:10].upper()
             receipt = {
                 "id": ref,
                 "status": "submitted",
@@ -235,29 +283,17 @@ class MockProvider:
                 "key": key,
                 "provider": "demo",
             }
-            record_type = "purchase_orders" if kind == "order" else "sent_reminders"
-            tx.put(shop, record_type, ref, {"id": ref, **payload})
+            tx.put(shop, "purchase_orders", ref, {"id": ref, **payload})
             tx.put(shop, "receipts", key, receipt)
             return receipt
 
-        return self.store.run(send)
-
-
-class BusinessProvider(MockProvider):
-    def submit(self, shop, key, kind, payload):
-        if payload.get("channel") == "twilio":
-            if sms_mode() != "twilio":
-                raise ConnectionRefusedError("Live SMS is disabled.")
-            receipt = send_twilio(payload) | {"key": key, "kind": kind}
-            self.store.run(lambda tx: tx.put(shop, "receipts", key, receipt))
-            return receipt
-        return super().submit(shop, key, kind, payload)
+        return self.store.run(place)
 
 
 class Workflows:
-    def __init__(self, store, provider=None, clock=now):
+    def __init__(self, store, gateway=None, clock=now):
         self.store = store
-        self.provider = provider or BusinessProvider(store)
+        self.gateway = gateway or Gateway(store)
         self.clock = clock
 
     def create(
@@ -271,6 +307,7 @@ class Workflows:
         request_id=None,
         expected=None,
         approve=False,
+        rationale=None,
     ):
         at = self.clock()
 
@@ -300,7 +337,9 @@ class Workflows:
             if sms:
                 f["sms"] = sms
             build(tx, shop, f, at)
-            event(f, at, actor, "Workflow created")
+            event(f, at, actor, "Workflow created", shop=shop)
+            if rationale:
+                event(f, at, "planner", rationale, shop=shop)
             if sms and approve and f["status"] == "review":
                 payload = f["actions"]["sms"]["payload"]
                 if expected == (payload["text"], payload["customer"], payload["phone"]):
@@ -311,6 +350,7 @@ class Workflows:
                         at,
                         "system",
                         "Invoice or recipient changed. Review the updated SMS.",
+                        shop=shop,
                     )
             tx.put(shop, "flows", f["id"], f)
             return f
@@ -335,7 +375,7 @@ class Workflows:
             if op == "approve" and f["status"] == "running":
                 return f
             if f["status"] not in allowed[op]:
-                raise HTTPException(409, "This workflow has already changed.")
+                raise HTTPException(409, "This was changed just now. Reload to see the latest.")
             if op == "edit":
                 if f.get("sms"):
                     raise HTTPException(
@@ -351,7 +391,7 @@ class Workflows:
                     note="",
                 )
                 build(tx, shop, f, at)
-                event(f, at, actor, "Plan edited")
+                event(f, at, actor, data.get("reason") or "Plan edited", shop=shop)
             elif op == "cancel":
                 f["status"] = (
                     "partial"
@@ -361,7 +401,7 @@ class Workflows:
                 for a in f["actions"].values():
                     if a["status"] == "draft":
                         a["status"] = "cancelled"
-                event(f, at, actor, "Remaining draft actions cancelled")
+                event(f, at, actor, "Remaining draft actions cancelled", shop=shop)
             else:
                 self._queue(f, shop, actor, at, op)
             tx.put(shop, "flows", key, f)
@@ -372,20 +412,26 @@ class Workflows:
     @staticmethod
     def _queue(f, shop, actor, at, op):
         key, version = f["id"], f["version"]
-        if f.get("sms", {}).get("mode") == "twilio":
-            if sms_mode() != "twilio":
-                raise HTTPException(409, "Live SMS is disabled.")
-            phone_number(f["actions"]["sms"]["payload"]["phone"])
-            twilio_settings()
         keys = [
             k
             for k, a in f["actions"].items()
-            if a["status"] == ("draft" if op == "approve" else "failed")
+            if (
+                a["status"] == "draft"
+                if op == "approve"
+                else a["status"] == "failed" or reconcilable(a)
+            )
         ]
         if not keys:
             raise HTTPException(409, "No eligible actions.")
         for k in keys:
             a = f["actions"][k]
+            if a["kind"] == "reminder":
+                notify.prepare(a["payload"]["channel"], "", a["payload"])
+        for k in keys:
+            a = f["actions"][k]
+            if a["status"] == "uncertain":
+                # Dispatched before: look up its receipt and resubmit only under the same key.
+                a["reconcile"] = True
             a.update(status="pending", error=None)
             if op == "approve":
                 a["key"] = hashlib.sha256(
@@ -408,6 +454,7 @@ class Workflows:
             at,
             actor,
             "Owner approved plan" if op == "approve" else "Retry requested",
+            shop=shop,
         )
 
     def _claim(self, tx, shop, key):
@@ -415,7 +462,8 @@ class Workflows:
         at = self.clock()
         if f["status"] != "running":
             return None
-        for k, a in f["actions"].items():
+        for k in sorted(f["actions"], key=lambda k: (k != "order", k)):
+            a = f["actions"][k]
             recovering = a["status"] == "sending"
             if recovering and datetime.fromisoformat(a["lease"]) > at:
                 continue
@@ -423,7 +471,7 @@ class Workflows:
                 continue
             payload = a["payload"]
             # A previously dispatched action must be reconciled before any new plan is made.
-            if not recovering:
+            if not recovering and not a.get("reconcile"):
                 if a["kind"] == "order":
                     spec = f["intent"]
                     stock = tx.get(shop, "stock", payload["sku"])
@@ -434,7 +482,6 @@ class Workflows:
                     )
                     valid = (
                         payload in quotes(tx, shop, payload["sku"], qty, at)
-                        and payload["total"] <= spec["budget"]
                         and payload["eta"] <= spec["deadline"]
                     )
                 elif f.get("sms"):
@@ -446,6 +493,7 @@ class Workflows:
                             at,
                             "system",
                             "Invoice is no longer overdue. SMS skipped.",
+                            shop=shop,
                         )
                         tx.put(shop, "flows", key, f)
                         return "again"
@@ -465,12 +513,16 @@ class Workflows:
                             at,
                             "system",
                             f"{payload['name']} no longer has an overdue balance",
+                            shop=shop,
                         )
                         tx.put(shop, "flows", key, f)
                         return "again"
+                    field = notify.get(payload["channel"]).address_field
                     valid = sorted(
                         (r["id"], r["balance"]) for r in payload["invoices"]
-                    ) == sorted((r["id"], r["balance"]) for r in rows)
+                    ) == sorted((r["id"], r["balance"]) for r in rows) and (
+                        not field or payload[field] == customer_phone(rows)
+                    )
                 if not valid:
                     # Drain existing claims before replacing their plan revision.
                     if any(b["status"] == "sending" for b in f["actions"].values()):
@@ -483,6 +535,7 @@ class Workflows:
                         at,
                         "system",
                         "Business terms changed. Review the revised plan.",
+                        shop=shop,
                     )
                     tx.put(shop, "flows", key, f)
                     return None
@@ -504,7 +557,7 @@ class Workflows:
                 if any(s in FINAL for s in statuses)
                 else "failed"
             )
-            event(f, at, "system", "Execution finished")
+            event(f, at, "system", "Execution finished", shop=shop)
             tx.put(shop, "flows", key, f)
         return None
 
@@ -519,21 +572,25 @@ class Workflows:
             receipt = None
             error = None
             try:
-                receipt = self.provider.lookup(shop, a["key"])
+                receipt = self.gateway.lookup(shop, a["key"])
                 if not receipt and recovering:
-                    if a["payload"].get("channel") == "twilio":
-                        state = "uncertain"
-                        error = "Check Twilio's message log before sending another SMS."
-                    else:
+                    if confirmable(a):
                         state = "pending"
+                    else:
+                        channel = notify.get(a["payload"]["channel"])
+                        state = "uncertain"
+                        error = (
+                            f"Check {channel.provider}'s message log before "
+                            f"sending another {channel.medium}."
+                        )
                 else:
-                    receipt = receipt or self.provider.submit(
+                    receipt = receipt or self.gateway.submit(
                         shop, a["key"], a["kind"], a["payload"]
                     )
                     state = receipt["status"]
             except TimeoutError:
                 try:
-                    receipt = self.provider.lookup(shop, a["key"])
+                    receipt = self.gateway.lookup(shop, a["key"])
                 except Exception:
                     log.exception("Receipt lookup failed for %s", a["key"])
                     receipt = None
@@ -559,13 +616,50 @@ class Workflows:
             item = f["actions"][k]
             if item.get("claim") != token:
                 return
+            item.pop("reconcile", None)
             item.update(status=state, receipt=receipt, error=error)
             event(
                 f,
                 self.clock(),
                 "system",
                 f"{k} · {state}" + (f" · {receipt['id']}" if receipt else ""),
+                shop=shop,
             )
             tx.put(shop, "flows", key, f)
 
         self.store.run(finish)
+
+    def receive(self, shop, key, actor, version):
+        """Book a delivered purchase order into stock, once."""
+        at = self.clock()
+
+        def change(tx):
+            f = find(tx, shop, key)
+            a = f["actions"].get("order")
+            if a and a.get("received_at"):
+                raise HTTPException(409, "Goods already received.")
+            if version != f["version"]:
+                raise HTTPException(
+                    409, "This plan changed. Refresh and review the latest version."
+                )
+            if not a or a["status"] not in {"submitted", "delivered"}:
+                raise HTTPException(
+                    409, "There is no submitted purchase order to receive."
+                )
+            qty, sku = a["payload"]["qty"], a["payload"]["sku"]
+            product = tx.get(shop, "stock", sku)
+            if product is None:
+                raise HTTPException(404, "Stock item not found.")
+            tx.put(shop, "stock", sku, product | {"stock": product["stock"] + qty})
+            a.update(received_at=at.isoformat(), received_qty=qty)
+            event(
+                f,
+                at,
+                actor,
+                f"Goods received: +{qty} {product['name']} ({product['pack']})",
+                shop=shop,
+            )
+            tx.put(shop, "flows", key, f)
+            return f
+
+        return self.store.run(change)

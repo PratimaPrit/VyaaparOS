@@ -8,7 +8,11 @@ import {
   Send,
   ShieldCheck,
 } from "lucide-react";
-import { Action, api, Data, dateLabel, Flow, inr, Intent } from "./api";
+import { Action, api, canApprove, Channel, Data, dateLabel, Flow, inr, Intent } from "./api";
+import { Paged } from "./Paged";
+
+type OrderAction = Action & { received_at?: string; received_qty?: number };
+const CHANGED = "This plan changed. Showing the latest version. Review it again.";
 
 export function Badge({ status }: { status: string }) {
   const labels: Record<string, string> = {
@@ -26,11 +30,13 @@ export function Badge({ status }: { status: string }) {
 export function Workflow({
   flow: f,
   data,
+  channels,
   onChange,
   onBack,
 }: {
   flow: Flow;
   data: Data;
+  channels: Record<string, Channel>;
   onChange: (f: Flow) => void;
   onBack: () => void;
 }) {
@@ -41,8 +47,26 @@ export function Workflow({
     [err, setErr] = useState(""),
     [busy, setBusy] = useState(false);
   const editable = ["clarification", "review"].includes(f.status);
-  const order = f.actions.order,
+  const owner = canApprove(data.user.role);
+  const order: OrderAction | undefined = f.actions.order,
     stock = data.stock.find((s) => s.id === f.intent.sku);
+  const receivable =
+    !!order &&
+    ["submitted", "delivered"].includes(order.status) &&
+    !order.received_at;
+  const retryable = Object.values(f.actions).some(
+    (a) =>
+      a.status === "failed" ||
+      (a.status === "uncertain" &&
+        (a.kind === "order" || !!channels[a.payload.channel!]?.confirmable)),
+  );
+  const sentBy = (a: Action) => {
+    const ch = channels[a.payload.channel!];
+    if (!ch) return "";
+    return ch.live
+      ? `${ch.medium} to ${a.payload.phone} via ${ch.provider}`
+      : `Demo ${ch.medium}: nobody is contacted`;
+  };
   const reminders = Object.values(f.actions).filter(
     (a) => a.kind === "reminder",
   );
@@ -68,7 +92,20 @@ export function Workflow({
       setEditing(false);
       onChange(next);
     } catch (e) {
-      setErr((e as Error).message);
+      // A conflict means someone else moved the flow on: show the latest version instead.
+      const latest = await api<Flow>("flows/" + f.id).catch(() => null);
+      if (
+        latest &&
+        (latest.version !== f.version ||
+          latest.status !== f.status ||
+          latest.events.length !== f.events.length)
+      ) {
+        setEditing(false);
+        onChange(latest);
+        setErr(CHANGED);
+      } else {
+        setErr((e as Error).message);
+      }
     } finally {
       setBusy(false);
     }
@@ -92,13 +129,19 @@ export function Workflow({
   return (
     <div>
       <button className="back" onClick={onBack}>
-        <ArrowLeft size={16} /> Workflows
+        <ArrowLeft size={16} /> Orders
       </button>
       <div className="heading-row">
         <div>
-          <div className="eyebrow">Workflow detail</div>
+          <div className="eyebrow">Details</div>
           <h1>
-            {f.intent.purchase ? "Purchase workflow" : "Reminder workflow"}
+            {f.intent.purchase && f.intent.reminders
+              ? "Stock order + udhaar reminders"
+              : f.intent.purchase
+                ? "Stock order"
+                : f.intent.reminders
+                  ? "Udhaar reminders"
+                  : "Needs more details"}
           </h1>
         </div>
         <Badge status={f.status} />
@@ -115,7 +158,7 @@ export function Workflow({
       {f.note && <p className="notice">{f.note}</p>}
       {editing && editable ? (
         <section className="panel">
-          <h2>Edit workflow</h2>
+          <h2>Change details</h2>
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -129,7 +172,7 @@ export function Workflow({
                   checked={form.purchase}
                   onChange={(e) => val("purchase", e.target.checked)}
                 />{" "}
-                Purchase stock
+                Order stock
               </label>
               <label>
                 <input
@@ -137,7 +180,7 @@ export function Workflow({
                   checked={form.reminders}
                   onChange={(e) => val("reminders", e.target.checked)}
                 />{" "}
-                Send overdue reminders
+                Send udhaar reminders
               </label>
             </div>
             {form.purchase && (
@@ -183,24 +226,6 @@ export function Workflow({
                   />
                 </label>
                 <label>
-                  Maximum budget (₹)
-                  <input
-                    type="number"
-                    min="0"
-                    step=".01"
-                    required
-                    value={form.budget === null ? "" : form.budget / 100}
-                    onChange={(e) =>
-                      val(
-                        "budget",
-                        e.target.value
-                          ? Math.round(+e.target.value * 100)
-                          : null,
-                      )
-                    }
-                  />
-                </label>
-                <label>
                   Delivery deadline
                   <input
                     type="date"
@@ -214,13 +239,16 @@ export function Workflow({
             {form.reminders && (
               <details>
                 <summary>Recipients and message text</summary>
-                {[
-                  ...new Set(
-                    data.invoices
-                      .filter((i) => i.balance > 0 && i.due < data.today)
-                      .map((i) => i.customer),
-                  ),
-                ].map((id) => {
+                <Paged
+                  label="Recipients"
+                  items={[
+                    ...new Set(
+                      data.invoices
+                        .filter((i) => i.balance > 0 && i.due < data.today)
+                        .map((i) => i.customer),
+                    ),
+                  ]}
+                >{(ids) => ids.map((id) => {
                   const inv = data.invoices.find((i) => i.customer === id)!;
                   const preview = reminders.find(
                     (a) => a.payload.customer === id,
@@ -257,7 +285,7 @@ export function Workflow({
                       )}
                     </div>
                   );
-                })}
+                })}</Paged>
               </details>
             )}
             <div className="actions">
@@ -286,9 +314,6 @@ export function Workflow({
                   "Current stock": stock?.stock,
                   "Delivery date": dateLabel(order.payload.eta!),
                   "Total incl. fees": inr(order.payload.total!),
-                  "Budget remaining": inr(
-                    (f.intent.budget || 0) - order.payload.total!,
-                  ),
                 }).map(([k, v]) => (
                   <div key={k}>
                     <small>{k}</small>
@@ -297,23 +322,42 @@ export function Workflow({
                 ))}
               </div>
               <div className="row-end">{outcomes(order)}</div>
+              {order.received_at ? (
+                <p className="notice">
+                  Received +{order.received_qty} on{" "}
+                  {dateLabel(order.received_at)}
+                </p>
+              ) : (
+                receivable &&
+                owner && (
+                  <div className="actions">
+                    <button
+                      className="primary"
+                      disabled={busy}
+                      onClick={() => change("receive")}
+                    >
+                      Mark goods received
+                    </button>
+                  </div>
+                )
+              )}
             </section>
           )}
           {reminders.length > 0 && (
             <section className="panel">
               <div className="section-title">
                 <Send />
-                <h2>Customer reminders</h2>
+                <h2>Udhaar reminders</h2>
                 <span className="count">{reminders.length}</span>
               </div>
               {!editable && (
                 <p className="outcome-summary">
                   {Object.entries(reminderCounts)
                     .map(([status, count]) => count + " " + status)
-                    .join(" ? ")}
+                    .join(" · ")}
                 </p>
               )}
-              {reminders.map((a) => (
+              <Paged items={reminders} label="Reminders">{(page) => page.map((a) => (
                 <details key={a.payload.customer}>
                   <summary>
                     <span>{a.payload.name}</span>
@@ -323,20 +367,18 @@ export function Workflow({
                     </span>
                   </summary>
                   <p>{a.payload.text}</p>
-                  {f.sms && <p>{f.sms.mode === "demo" ? "Demo SMS" : "SMS to " + a.payload.phone}</p>}
+                  {sentBy(a) && <p>{sentBy(a)}</p>}
                   {a.receipt && <code>{a.receipt.id}</code>}
                   {a.error && <p>{a.error}</p>}
                 </details>
-              ))}
+              ))}</Paged>
             </section>
           )}
           {editable && (
             <div className="actions">
               <button
                 className="primary"
-                disabled={
-                  busy || data.user.role !== "owner" || f.status !== "review"
-                }
+                disabled={busy || !owner || f.status !== "review"}
                 onClick={() => change("approve")}
               >
                 <ShieldCheck size={17} />
@@ -344,15 +386,15 @@ export function Workflow({
               </button>
               {!f.sms && <button onClick={edit}>Edit plan</button>}
               <button disabled={busy} onClick={() => change("cancel")}>
-                Cancel workflow
+                Cancel
               </button>
             </div>
           )}
-          {editable && data.user.role !== "owner" && (
+          {editable && !owner && (
             <p className="notice">An owner must approve this plan.</p>
           )}
-          {Object.values(f.actions).some((a) => a.status === "failed") &&
-            data.user.role === "owner" && (
+          {retryable &&
+            owner && (
               <button
                 className="primary"
                 disabled={busy}
@@ -368,8 +410,8 @@ export function Workflow({
           <ClipboardCheck />
           <h2>Activity log</h2>
         </div>
-        {[...f.events].reverse().map((e, i) => (
-          <div className="audit" key={i}>
+        <Paged items={[...f.events].reverse()} label="Activity log">{(page) => page.map((e, i) => (
+          <div className="audit" key={e.at + i}>
             <Clock3 size={15} />
             <span>
               {e.message}
@@ -382,7 +424,7 @@ export function Workflow({
               })}
             </time>
           </div>
-        ))}
+        ))}</Paged>
       </section>
     </div>
   );

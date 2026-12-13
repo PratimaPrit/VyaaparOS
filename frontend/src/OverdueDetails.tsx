@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { MessageSquare, X } from "lucide-react";
-import { api, type Flow, type Invoice } from "./api";
+import { api, type Channel, type Flow, type Invoice } from "./api";
 
 const fullDate = new Intl.DateTimeFormat("en-IN", {
   day: "numeric", month: "long", year: "numeric", timeZone: "UTC",
 });
 
-type Preview = {mode: "demo" | "twilio"; invoice: Invoice; phone: string; text: string; eligible: boolean};
+type Preview = {channel: Channel; invoice: Invoice; phone: string; text: string; eligible: boolean};
 
-export function OverdueDetails({ invoice, today, owner, onSaved, onReview, onClose }: {
+export function OverdueDetails({ invoice, today, owner, sms = true, onSaved, onReview, onClose }: {
   invoice: Invoice;
   today: string;
   owner: boolean;
+  /** false: overdue facts only (the Overdue badge); true: with the SMS reminder (Send alert). */
+  sms?: boolean;
   onSaved: () => void;
   onReview: (f: Flow) => void;
   onClose: () => void;
@@ -25,12 +27,13 @@ export function OverdueDetails({ invoice, today, owner, onSaved, onReview, onClo
   const [requestId] = useState(() => crypto.randomUUID());
   const path = "invoices/" + encodeURIComponent(invoice.id) + "/sms";
   useEffect(() => {
+    if (!sms) return;
     let closed = false;
     api<Preview>(path).then(result => {
       if (!closed) { setPreview(result); setPhone(result.phone); }
     }).catch(e => {if (!closed) setError(e.message);});
     return () => {closed = true;};
-  }, [path]);
+  }, [path, sms]);
   useEffect(() => {
     if (flow?.status !== "running") return;
     let closed = false;
@@ -53,7 +56,7 @@ export function OverdueDetails({ invoice, today, owner, onSaved, onReview, onClo
     setBusy(true); setError("");
     try {
       const result = await api<Flow>(path, "POST", {request_id: requestId, customer:preview.invoice.customer,
-        mode:preview.mode, phone, text:preview.text, send:owner});
+        channel:preview.channel.name, phone, text:preview.text, send:owner});
       setFlow(result); onSaved();
     } catch (e) {setError((e as Error).message);}
     finally {setBusy(false);}
@@ -68,6 +71,8 @@ export function OverdueDetails({ invoice, today, owner, onSaved, onReview, onClo
   const due = Date.parse(invoice.due);
   const asOf = Date.parse(today);
   const days = (asOf - due) / 86_400_000;
+  const channel = preview?.channel;
+  const medium = channel?.medium ?? "";
 
   return (
     <dialog ref={dialog} className="overdue-details" aria-labelledby="overdue-heading" onClose={onClose}>
@@ -79,35 +84,37 @@ export function OverdueDetails({ invoice, today, owner, onSaved, onReview, onClo
         <p>{invoice.name} · {invoice.id}</p>
         <dl>
           <dt>Original due date</dt><dd><time dateTime={invoice.due}>{fullDate.format(due)}</time></dd>
-          <dt>Time overdue</dt><dd>{days} {days === 1 ? "day" : "days"} overdue</dd>
+          <dt>Time overdue</dt><dd>{days > 0 ? `${days} ${days === 1 ? "day" : "days"} overdue`
+            : days === 0 ? "Due today (not paid at purchase)" : `Not due yet (due ${fullDate.format(due)})`}</dd>
         </dl>
         <small>As of {fullDate.format(asOf)}</small>
-        <section className="sms-panel">
-          <h3><MessageSquare size={17}/> SMS reminder</h3>
+        {sms && <section className="sms-panel">
+          <h3><MessageSquare size={17}/> {medium ? `${medium} reminder` : "Reminder"}</h3>
           {error && <p className="error" role="alert">{error}</p>}
           {!preview && !error && <p role="status">Loading reminder…</p>}
           {preview && !preview.eligible && <p>This invoice no longer has an overdue balance.</p>}
           {preview?.eligible && !flow && <form onSubmit={submit}>
             <p className="sms-text">{preview.text}</p>
-            {preview.mode === "twilio" && <label>Customer mobile number
+            {preview.channel.address && <label>{preview.channel.address}
               <input type="tel" required readOnly={!!preview.phone} autoComplete="off" maxLength={35}
                 value={phone} placeholder="+91…" onChange={e => setPhone(e.target.value)} />
             </label>}
-            {preview.mode === "demo" && <small>Demo mode simulates the SMS. No phone is contacted.</small>}
+            {!preview.channel.live && <small>Demo mode simulates the {medium}. Nobody is contacted.</small>}
             <button className="primary" disabled={busy}>
-              {busy ? "Preparing…" : !owner ? "Draft SMS for owner" : preview.mode === "twilio" ? "Send SMS" : "Simulate SMS"}
+              {busy ? "Preparing…" : !owner ? `Draft ${medium} for owner`
+                : preview.channel.live ? `Send ${medium}` : `Simulate ${medium}`}
             </button>
           </form>}
           {flow && <div role="status">
             <p>{flow.status === "running" ? "Submitting reminder…" :
               flow.status === "review" ? (owner ? "Details changed. Review the updated reminder before sending." : "Draft saved for owner approval.") :
               flow.actions.sms?.status === "skipped" ? "Skipped because the invoice is no longer overdue." :
-              flow.actions.sms?.receipt ? (flow.sms?.mode === "demo" ? "SMS simulated." : "SMS accepted by Twilio.") :
-              flow.actions.sms?.error || "Check the workflow for the submission result."}</p>
+              flow.actions.sms?.receipt ? (channel?.live ? `${medium} accepted by ${channel.provider}.` : `${medium} simulated.`) :
+              flow.actions.sms?.error || "Open the details to see whether it was sent."}</p>
             {flow.actions.sms?.receipt && <small>Reference {flow.actions.sms.receipt.id}</small>}
-            <button className="link" onClick={() => onReview(flow)}>View workflow</button>
+            <button className="link" onClick={() => onReview(flow)}>Open details</button>
           </div>}
-        </section>
+        </section>}
       </div>
     </dialog>
   );

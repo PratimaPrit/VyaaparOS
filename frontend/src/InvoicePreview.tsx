@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Download, ExternalLink, X } from "lucide-react";
-import { token } from "./api";
+import { authHeaders } from "./api";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
 export function InvoicePreview({
@@ -26,7 +26,7 @@ export function InvoicePreview({
       const response = await fetch(
         "/api/invoices/" + encodeURIComponent(id) + "/pdf",
         {
-          headers: { Authorization: "Bearer " + (await token()), Accept: "application/json" },
+          headers: { ...(await authHeaders()), Accept: "application/json" },
           signal: controller.signal,
         },
       );
@@ -77,7 +77,7 @@ export function InvoicePreview({
       ref={dialog}
       className="invoice-preview"
       aria-labelledby="invoice-title"
-      onCancel={onClose}
+      onClose={onClose}
     >
       <div className="invoice-toolbar">
         <h2 id="invoice-title">Invoice {id}</h2>
@@ -91,7 +91,7 @@ export function InvoicePreview({
             </a>
           </>
         )}
-        <button autoFocus aria-label="Close invoice" onClick={onClose}>
+        <button autoFocus aria-label="Close invoice" onClick={() => dialog.current?.close()}>
           <X size={18} />
         </button>
       </div>
